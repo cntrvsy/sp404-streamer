@@ -2,7 +2,11 @@ name: CI & Release
 
 on:
   push:
+    branches: [ "main" ]
     tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
   check:
@@ -43,10 +47,10 @@ jobs:
         run: cargo fmt --check
 
       - name: Run Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test
+        run: cargo test --locked
 
   release:
     name: Build & Publish Release
@@ -63,6 +67,17 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -71,14 +86,16 @@ jobs:
             libspa-0.2-dev \
             libclang-dev \
             pkg-config \
-            libwayland-dev \
-            libfuse2t64
+            libwayland-dev
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
-      - name: Package standard Linux release tarball
+      - name: Package Linux binary & release archive
         run: |
+          cp target/release/sp404-streamer sp404-streamer-linux-x86_64
+          chmod +x sp404-streamer-linux-x86_64
+
           PKG_NAME="sp404-streamer-x86_64-linux"
           mkdir -p "${PKG_NAME}"
           cp target/release/sp404-streamer "${PKG_NAME}/"
@@ -90,55 +107,15 @@ jobs:
           cp LICENSE "${PKG_NAME}/"
           tar -czf "${PKG_NAME}.tar.gz" "${PKG_NAME}"
 
-      - name: Package AppImage
-        run: |
-          APPDIR="/tmp/AppDir"
-          rm -rf "${APPDIR}"
-          mkdir -p "${APPDIR}/usr/bin"
-          mkdir -p "${APPDIR}/usr/share/applications"
-          mkdir -p "${APPDIR}/usr/share/metainfo"
-          mkdir -p "${APPDIR}/usr/share/icons/hicolor/128x128/apps"
-          mkdir -p "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
-          mkdir -p "${APPDIR}/usr/share/icons/hicolor/scalable/apps"
-
-          cp target/release/sp404-streamer "${APPDIR}/usr/bin/"
-          cp assets/sp404-streamer.desktop "${APPDIR}/"
-          cp assets/sp404-streamer.desktop "${APPDIR}/usr/share/applications/"
-          cp assets/sp404-streamer.metainfo.xml "${APPDIR}/usr/share/metainfo/"
-          cp assets/sp404-streamer.png "${APPDIR}/"
-          cp assets/sp404-streamer.png "${APPDIR}/usr/share/icons/hicolor/128x128/apps/"
-          cp assets/icon-256.png "${APPDIR}/usr/share/icons/hicolor/256x256/apps/sp404-streamer.png"
-          cp assets/sp404-streamer.svg "${APPDIR}/"
-          cp assets/sp404-streamer.svg "${APPDIR}/usr/share/icons/hicolor/scalable/apps/"
-          ln -sf sp404-streamer.png "${APPDIR}/.DirIcon"
-
-          # Standard AppRun entrypoint
-          cat << 'EOF' > "${APPDIR}/AppRun"
-          #!/bin/sh
-          HERE="$(dirname "$(readlink -f "${0}")")"
-          export PATH="${HERE}/usr/bin:${PATH}"
-          export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-          if [ ! -t 0 ] && [ "$#" -eq 0 ]; then
-            exec "${HERE}/usr/bin/sp404-streamer" --window
-          fi
-          exec "${HERE}/usr/bin/sp404-streamer" "$@"
-          EOF
-          chmod +x "${APPDIR}/AppRun"
-
-          # Download and execute official appimagetool
-          curl -sLo /tmp/appimagetool "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
-          chmod +x /tmp/appimagetool
-          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 /tmp/appimagetool --appimage-extract-and-run "${APPDIR}" "sp404-streamer-x86_64.AppImage"
-
       - name: Generate SHA-256 checksums
         run: |
-          sha256sum sp404-streamer-x86_64-linux.tar.gz sp404-streamer-x86_64.AppImage > sp404-streamer-checksums.txt
+          sha256sum sp404-streamer-linux-x86_64 sp404-streamer-x86_64-linux.tar.gz > sp404-streamer-checksums.txt
 
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            sp404-streamer-linux-x86_64
             sp404-streamer-x86_64-linux.tar.gz
-            sp404-streamer-x86_64.AppImage
             sp404-streamer-checksums.txt
           generate_release_notes: true

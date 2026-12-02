@@ -523,8 +523,8 @@ pub fn export_conformed_wav(
         let mut dither_rng = TpdfDitherRng::new(0xA404_C0DE);
 
         for frame in 0..n_frames {
-            for ch in 0..processed.channels {
-                let sample = processed.samples[ch][frame].clamp(-1.0, 1.0);
+            for channel_samples in processed.samples.iter().take(processed.channels) {
+                let sample = channel_samples[frame].clamp(-1.0, 1.0);
                 let scaled = sample * MAX_16BIT;
                 let dithered = if options.tpdf_dither {
                     scaled + dither_rng.next_tpdf_lsb()
