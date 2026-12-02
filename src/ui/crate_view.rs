@@ -1,32 +1,32 @@
-//! Sample Crate UI panel for fast auditioning, staging, conforming, and SD sync.
+//! Native TUI Sample Crate view (`yazi`-style Browser + Staged Crate + Modal Export).
+//!
+//! Keeps panels pure data with zero fake toolbars, adapts across wide/tall-narrow/compact
+//! viewports, and delegates decoding, slicing, and SD writes asynchronously to `UiWorker`.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use eframe::egui::{self, Color32, RichText, Stroke, Ui, Vec2};
-use egui_extras::{Column, Size, StripBuilder, TableBuilder};
 use parking_lot::{Mutex, RwLock};
-use tracing::{error, warn};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+};
 
 use crate::audio::PreviewPlayer;
-use crate::sample_crate::conformer::{
-    DecodedAudio, decode_audio_file, export_conformed_wav, stage_audio_file,
-};
+use crate::sample_crate::conformer::{DecodedAudio, decode_audio_file, export_conformed_wav};
 use crate::sample_crate::model::{ConformOptions, SdCardInfo, StagedSample, UnmountedCard};
-use crate::sample_crate::sd_detector::{detect_sd_card_full, safe_eject};
-use crate::sample_crate::slicer::{
-    ChopMode, compute_slice_frames, export_chopped_slices, slice_frames_to_ratios,
-};
-use crate::ui::theme::RolandTheme;
-use crate::ui::widgets::WaveformView;
+use crate::ui::app::HitAreas;
+use crate::ui::file_browser::{BrowserFilter, FileBrowserState, render_file_browser};
+use crate::ui::theme::{Theme, sanitize_display, truncate_display};
+use crate::ui::widgets::WaveformWidget;
+use crate::ui::worker::UiEffect;
 
-static NEXT_SAMPLE_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Live progress report for background export operations.
+/// Live progress report for background batch export operations.
 #[derive(Debug, Clone)]
 pub enum ExportProgress {
     Idle,
@@ -40,1302 +40,1096 @@ pub enum ExportProgress {
 }
 
 impl ExportProgress {
-    pub const fn is_idle(&self) -> bool {
-        matches!(self, Self::Idle)
-    }
-
     pub const fn is_exporting(&self) -> bool {
         matches!(self, Self::Exporting { .. })
     }
+}
 
-    pub const fn is_success(&self) -> bool {
-        matches!(self, Self::Success(_))
-    }
+/// Active focus pane inside the Sample Crate tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CratePane {
+    #[default]
+    Browser,
+    Staged,
+}
 
-    pub const fn is_error(&self) -> bool {
-        matches!(self, Self::Error(_))
+impl CratePane {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Browser => Self::Staged,
+            Self::Staged => Self::Browser,
+        }
     }
 }
 
-/// Exclusive row actions dispatched from egui table rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CrateRowAction {
-    None,
-    Select(usize),
-    MoveUp(usize),
-    MoveDown(usize),
-    Remove(usize),
+/// Navigable fields inside the Conform & Export modal (`w`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportField {
+    #[default]
+    KitName,
+    Normalize,
+    TrimSilence,
+    MicroFades,
+    TpdfDither,
+    PadPrefix,
+    StartExport,
 }
 
-/// State of the Sample Crate tab.
+impl ExportField {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::KitName => Self::Normalize,
+            Self::Normalize => Self::TrimSilence,
+            Self::TrimSilence => Self::MicroFades,
+            Self::MicroFades => Self::TpdfDither,
+            Self::TpdfDither => Self::PadPrefix,
+            Self::PadPrefix => Self::StartExport,
+            Self::StartExport => Self::KitName,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::KitName => Self::StartExport,
+            Self::Normalize => Self::KitName,
+            Self::TrimSilence => Self::Normalize,
+            Self::MicroFades => Self::TrimSilence,
+            Self::TpdfDither => Self::MicroFades,
+            Self::PadPrefix => Self::TpdfDither,
+            Self::StartExport => Self::PadPrefix,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::KitName => 0,
+            Self::Normalize => 1,
+            Self::TrimSilence => 2,
+            Self::MicroFades => 3,
+            Self::TpdfDither => 4,
+            Self::PadPrefix => 5,
+            Self::StartExport => 6,
+        }
+    }
+}
+
+/// Text-input focus states inside the Sample Crate tab or Export modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CrateInputMode {
+    #[default]
+    Normal,
+    EditingFilter,
+    EditingKitName,
+}
+
+/// Pure state container for the Sample Crate tab.
 pub struct CrateState {
+    pub active_pane: CratePane,
+    pub browser: FileBrowserState,
     pub staged_samples: Vec<StagedSample>,
     pub decoded_cache: Arc<RwLock<HashMap<PathBuf, DecodedAudio>>>,
-    pub selected_index: Option<usize>,
+    pub selected_path: Option<PathBuf>,
+    pub input_mode: CrateInputMode,
+    pub export_focus: ExportField,
     pub target_folder_name: String,
     pub options: ConformOptions,
     pub detected_sd: Option<SdCardInfo>,
     pub unmounted_cards: Vec<UnmountedCard>,
-    pub last_sd_scan: Instant,
-    pub status_message: Option<(String, bool)>, // (message, is_error)
+    pub status_message: Option<(String, bool)>,
     pub export_status: Arc<Mutex<ExportProgress>>,
     pub export_cancel_flag: Arc<AtomicBool>,
+    pub ingesting_count: usize,
+
+    // Auto-Chop async state
     pub auto_chop_enabled: bool,
     pub chop_slice_count: usize,
     pub chop_even_grid: bool,
     pub chop_sensitivity: f32,
+    pub active_slice_request_id: u64,
+    pub slices_loading: bool,
+    pub cached_slice_path: Option<PathBuf>,
+    pub cached_slice_frames: Vec<usize>,
+    pub cached_slice_ratios: Vec<f32>,
+
     pub search_filter: String,
 }
 
 impl Default for CrateState {
     fn default() -> Self {
-        let status = detect_sd_card_full();
-        Self {
-            staged_samples: Vec::new(),
-            decoded_cache: Arc::new(RwLock::new(HashMap::new())),
-            selected_index: None,
-            target_folder_name: "Kit_01".to_string(),
-            options: ConformOptions::default(),
-            detected_sd: status.card,
-            unmounted_cards: status.unmounted_candidates,
-            last_sd_scan: Instant::now(),
-            status_message: None,
-            export_status: Arc::new(Mutex::new(ExportProgress::Idle)),
-            export_cancel_flag: Arc::new(AtomicBool::new(false)),
-            auto_chop_enabled: false,
-            chop_slice_count: 16,
-            chop_even_grid: false,
-            chop_sensitivity: 0.65,
-            search_filter: String::new(),
-        }
+        Self::with_start_dir(FileBrowserState::default_start_dir())
     }
 }
 
 impl CrateState {
-    /// Rescans for SD cards every 2 seconds or fast-drops disconnected cards
-    pub fn refresh_sd_if_needed(&mut self) {
-        if let Some(ref sd) = self.detected_sd
-            && !sd.mount_path.exists()
+    pub fn with_start_dir(start_dir: PathBuf) -> Self {
+        Self {
+            active_pane: CratePane::Browser,
+            browser: FileBrowserState::new(start_dir, BrowserFilter::Audio),
+            staged_samples: Vec::new(),
+            decoded_cache: Arc::new(RwLock::new(HashMap::new())),
+            selected_path: None,
+            input_mode: CrateInputMode::Normal,
+            export_focus: ExportField::KitName,
+            target_folder_name: "Kit_01".to_string(),
+            options: ConformOptions::default(),
+            detected_sd: None,
+            unmounted_cards: Vec::new(),
+            status_message: None,
+            export_status: Arc::new(Mutex::new(ExportProgress::Idle)),
+            export_cancel_flag: Arc::new(AtomicBool::new(false)),
+            ingesting_count: 0,
+            auto_chop_enabled: false,
+            chop_slice_count: 16,
+            chop_even_grid: false,
+            chop_sensitivity: 0.65,
+            active_slice_request_id: 0,
+            slices_loading: false,
+            cached_slice_path: None,
+            cached_slice_frames: Vec::new(),
+            cached_slice_ratios: Vec::new(),
+            search_filter: String::new(),
+        }
+    }
+
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let filter = self.search_filter.trim().to_lowercase();
+        self.staged_samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| filter.is_empty() || s.clean_name.to_lowercase().contains(&filter))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        let path = self.selected_path.as_ref()?;
+        self.staged_samples
+            .iter()
+            .position(|s| &s.source_path == path)
+    }
+
+    pub fn selected_sample(&self) -> Option<&StagedSample> {
+        self.selected_index()
+            .and_then(|i| self.staged_samples.get(i))
+    }
+
+    pub fn push_staged_sample(&mut self, sample: StagedSample, suggested_kit: Option<String>) {
+        if self
+            .staged_samples
+            .iter()
+            .any(|s| s.source_path == sample.source_path)
         {
-            self.detected_sd = None;
+            return;
         }
+        if self.staged_samples.is_empty()
+            && let Some(kit) = suggested_kit
+        {
+            self.target_folder_name = kit;
+        }
+        if self.selected_path.is_none() {
+            self.selected_path = Some(sample.source_path.clone());
+        }
+        self.staged_samples.push(sample);
+    }
 
-        if self.last_sd_scan.elapsed() > Duration::from_secs(2) {
-            self.force_refresh_sd();
+    pub fn select_next(&mut self) {
+        let visible = self.filtered_indices();
+        if visible.is_empty() {
+            self.selected_path = None;
+            return;
+        }
+        let next_vis = match self
+            .selected_index()
+            .and_then(|sel| visible.iter().position(|&i| i == sel))
+        {
+            Some(pos) if pos + 1 < visible.len() => pos + 1,
+            Some(pos) => pos,
+            None => 0,
+        };
+        let next_path = self.staged_samples[visible[next_vis]].source_path.clone();
+        if self.selected_path.as_ref() != Some(&next_path) {
+            self.selected_path = Some(next_path);
+            self.invalidate_slices();
         }
     }
 
-    /// Immediate full hardware rescan and auto-mount
-    pub fn force_refresh_sd(&mut self) {
-        let status = detect_sd_card_full();
-        self.detected_sd = status.card;
-        self.unmounted_cards = status.unmounted_candidates;
-        self.last_sd_scan = Instant::now();
+    pub fn select_prev(&mut self) {
+        let visible = self.filtered_indices();
+        if visible.is_empty() {
+            self.selected_path = None;
+            return;
+        }
+        let prev_vis = match self
+            .selected_index()
+            .and_then(|sel| visible.iter().position(|&i| i == sel))
+        {
+            Some(pos) => pos.saturating_sub(1),
+            None => 0,
+        };
+        let prev_path = self.staged_samples[visible[prev_vis]].source_path.clone();
+        if self.selected_path.as_ref() != Some(&prev_path) {
+            self.selected_path = Some(prev_path);
+            self.invalidate_slices();
+        }
     }
 
-    /// Stages a selected audio file or all audio files in a selected directory (recursive).
-    pub fn ingest_path(&mut self, path: &Path) {
-        if path.is_dir() {
-            let mut files = Vec::new();
-            Self::collect_audio_files(path, &mut files);
-            files.sort();
-
-            if self.staged_samples.is_empty()
-                && let Some(dir_name) = path.file_name().and_then(|n| n.to_str())
-            {
-                self.target_folder_name = dir_name.to_string();
+    pub fn select_by_index(&mut self, orig_idx: usize) {
+        if let Some(sample) = self.staged_samples.get(orig_idx) {
+            let new_path = sample.source_path.clone();
+            if self.selected_path.as_ref() != Some(&new_path) {
+                self.selected_path = Some(new_path);
+                self.invalidate_slices();
             }
-
-            for f in files {
-                self.stage_single_file(&f);
-            }
-        } else if is_supported_audio_extension(path) {
-            self.stage_single_file(path);
         }
     }
 
-    fn collect_audio_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    Self::collect_audio_files(&p, out);
-                } else if is_supported_audio_extension(&p) {
-                    out.push(p);
-                }
-            }
+    pub fn move_selected_up(&mut self) {
+        if let Some(idx) = self.selected_index()
+            && idx > 0
+        {
+            self.staged_samples.swap(idx, idx - 1);
         }
     }
 
-    fn stage_single_file(&mut self, path: &Path) {
-        if self.staged_samples.iter().any(|s| s.source_path == path) {
+    pub fn move_selected_down(&mut self) {
+        if let Some(idx) = self.selected_index()
+            && idx + 1 < self.staged_samples.len()
+        {
+            self.staged_samples.swap(idx, idx + 1);
+        }
+    }
+
+    /// Removes the selected sample and moves selection cleanly to the next surviving neighbor.
+    pub fn remove_selected(&mut self, preview_player: &PreviewPlayer) {
+        let Some(idx) = self.selected_index() else {
+            return;
+        };
+        let visible_before = self.filtered_indices();
+        let vis_pos = visible_before.iter().position(|&i| i == idx);
+
+        preview_player.stop();
+        self.staged_samples.remove(idx);
+        self.invalidate_slices();
+
+        if self.staged_samples.is_empty() {
+            self.selected_path = None;
             return;
         }
 
-        let id = NEXT_SAMPLE_ID.fetch_add(1, Ordering::Relaxed);
-        match stage_audio_file(id, path, self.options.max_name_len) {
-            Ok(sample) => {
-                if self.selected_index.is_none() {
-                    self.selected_index = Some(self.staged_samples.len());
-                }
-                self.staged_samples.push(sample);
-            }
-            Err(e) => {
-                warn!("Failed to stage {}: {e}", path.display());
-            }
+        let visible_after = self.filtered_indices();
+        if !visible_after.is_empty() {
+            let next_pos = vis_pos.unwrap_or(0).min(visible_after.len() - 1);
+            let target_idx = visible_after[next_pos];
+            self.selected_path = Some(self.staged_samples[target_idx].source_path.clone());
+        } else {
+            let fallback_idx = idx.min(self.staged_samples.len() - 1);
+            self.selected_path = Some(self.staged_samples[fallback_idx].source_path.clone());
         }
     }
-}
 
-fn is_supported_audio_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_lowercase().as_str(),
-        "wav" | "mp3" | "flac" | "aif" | "aiff" | "ogg" | "opus" | "m4a" | "aac"
-    )
-}
-
-/// Renders the Crate view in the given egui UI.
-pub fn render_crate_view(ui: &mut Ui, state: &mut CrateState, preview_player: &PreviewPlayer) {
-    state.refresh_sd_if_needed();
-
-    if preview_player.is_playing() {
-        ui.ctx().request_repaint();
+    pub fn clear_all(&mut self, preview_player: &PreviewPlayer) {
+        preview_player.stop();
+        self.staged_samples.clear();
+        self.selected_path = None;
+        self.search_filter.clear();
+        self.invalidate_slices();
     }
 
-    // 1. Handle Keyboard Navigation (Guarded against typing in TextEdits!)
-    handle_keyboard_shortcuts(ui, state, preview_player);
-
-    // Calculate dynamic bottom height for the Export deck
-    let mut bottom_deck_h = 138.0;
-    if state.status_message.is_some() || !state.export_status.lock().is_idle() {
-        bottom_deck_h += 22.0;
-    }
-    if state
-        .detected_sd
-        .as_ref()
-        .map(|sd| sd.is_read_only)
-        .unwrap_or(false)
-    {
-        bottom_deck_h += 16.0;
+    pub fn invalidate_slices(&mut self) {
+        self.active_slice_request_id = self.active_slice_request_id.wrapping_add(1);
+        self.slices_loading = false;
+        self.cached_slice_path = None;
+        self.cached_slice_frames.clear();
+        self.cached_slice_ratios.clear();
     }
 
-    StripBuilder::new(ui)
-        .size(Size::remainder().at_least(180.0))
-        .size(Size::exact(RolandTheme::CARD_GAP))
-        .size(Size::exact(bottom_deck_h))
-        .vertical(|mut strip| {
-            // ================================================================
-            // TOP CARD (Remainder): Staged Samples Table & Waveform Strip
-            // ================================================================
-            strip.cell(|ui| {
-                render_staging_deck(ui, state, preview_player);
-            });
+    pub fn request_slices_if_needed(&mut self) -> Option<UiEffect> {
+        if !self.auto_chop_enabled {
+            return None;
+        }
+        let path = self.selected_sample()?.source_path.clone();
+        self.active_slice_request_id = self.active_slice_request_id.wrapping_add(1);
+        self.slices_loading = true;
+        Some(UiEffect::ComputeSlices {
+            request_id: self.active_slice_request_id,
+            path,
+            slice_count: self.chop_slice_count,
+            even_grid: self.chop_even_grid,
+            sensitivity: self.chop_sensitivity,
+        })
+    }
 
-            strip.cell(|_ui| {});
+    /// Applies an async slice calculation result only if its request identity matches current state.
+    pub fn apply_slices_result(
+        &mut self,
+        request_id: u64,
+        path: PathBuf,
+        frames: Vec<usize>,
+        ratios: Vec<f32>,
+    ) -> bool {
+        if request_id != self.active_slice_request_id || self.selected_path.as_ref() != Some(&path)
+        {
+            return false;
+        }
+        self.slices_loading = false;
+        self.cached_slice_path = Some(path);
+        self.cached_slice_frames = frames;
+        self.cached_slice_ratios = ratios;
+        true
+    }
 
-            // ================================================================
-            // BOTTOM CARD: 2-Column Aligned Conform & SD Export Deck
-            // ================================================================
-            strip.cell(|ui| {
-                render_export_deck(ui, state);
-            });
+    pub fn cycle_chop_slice_count(&mut self, forward: bool) {
+        const COUNTS: &[usize] = &[4, 8, 12, 16];
+        let pos = COUNTS
+            .iter()
+            .position(|&c| c == self.chop_slice_count)
+            .unwrap_or(3);
+        let next = if forward {
+            (pos + 1) % COUNTS.len()
+        } else {
+            pos.checked_sub(1).unwrap_or(COUNTS.len() - 1)
+        };
+        self.chop_slice_count = COUNTS[next];
+    }
+
+    pub fn adjust_chop_sensitivity(&mut self, delta: f32) {
+        let next = ((self.chop_sensitivity + delta) * 100.0).round() / 100.0;
+        self.chop_sensitivity = next.clamp(0.10, 0.95);
+    }
+
+    pub fn build_chop_export_effect(&mut self) -> Option<UiEffect> {
+        let Some(ref sd) = self.detected_sd else {
+            self.status_message =
+                Some(("Mount an SD card before exporting slices".to_string(), true));
+            return None;
+        };
+        if sd.is_read_only {
+            self.status_message = Some(("SD card is read-only".to_string(), true));
+            return None;
+        }
+        let sample = self.selected_sample()?.clone();
+        let dest_dir = sd.import_path.join(self.target_folder_name.trim());
+        Some(UiEffect::ExportChoppedSlices {
+            path: sample.source_path,
+            base_name: sample.clean_name,
+            dest_dir,
+            slice_count: self.chop_slice_count,
+            even_grid: self.chop_even_grid,
+            sensitivity: self.chop_sensitivity,
+            options: self.options.clone(),
+        })
+    }
+
+    pub fn can_export(&self) -> bool {
+        let is_exporting = self.export_status.lock().is_exporting();
+        let (has_sd, is_ro, free_bytes) = if let Some(ref sd) = self.detected_sd {
+            (true, sd.is_read_only, sd.free_bytes)
+        } else {
+            (false, false, 0)
+        };
+        let total_duration: f32 = self.staged_samples.iter().map(|s| s.duration_secs).sum();
+        let req_bytes = (total_duration * 192_000.0 * 1.05) as u64;
+        let is_space_insufficient =
+            has_sd && !self.staged_samples.is_empty() && free_bytes < req_bytes;
+        let clean_folder = self.target_folder_name.trim();
+        let is_folder_valid = !clean_folder.is_empty()
+            && clean_folder.len() <= 16
+            && !clean_folder
+                .chars()
+                .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
+
+        has_sd
+            && !is_ro
+            && !self.staged_samples.is_empty()
+            && !is_exporting
+            && !is_space_insufficient
+            && is_folder_valid
+    }
+
+    pub fn execute_export(&mut self) {
+        if !self.can_export() {
+            return;
+        }
+        let Some(ref sd) = self.detected_sd else {
+            return;
+        };
+
+        let target_dir = sd.import_path.join(self.target_folder_name.trim());
+        let options = self.options.clone();
+        let samples = self.staged_samples.clone();
+        let cache = Arc::clone(&self.decoded_cache);
+        let export_status = Arc::clone(&self.export_status);
+        let target_folder_name = self.target_folder_name.trim().to_string();
+        let rel_import_path = sd.relative_import_path();
+
+        self.export_cancel_flag.store(false, Ordering::Relaxed);
+        let cancel_flag = Arc::clone(&self.export_cancel_flag);
+
+        *export_status.lock() = ExportProgress::Exporting {
+            current: 0,
+            total: samples.len(),
+            current_name: "Starting export...".to_string(),
+        };
+
+        std::thread::spawn(move || {
+            let total = samples.len();
+            let mut success_count = 0usize;
+
+            for (idx, sample) in samples.iter().enumerate() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    *export_status.lock() = ExportProgress::Idle;
+                    return;
+                }
+
+                *export_status.lock() = ExportProgress::Exporting {
+                    current: idx + 1,
+                    total,
+                    current_name: sample.clean_name.clone(),
+                };
+
+                let audio_res = {
+                    let cache_read = cache.read();
+                    cache_read.get(&sample.source_path).cloned()
+                };
+
+                let audio = match audio_res {
+                    Some(a) => a,
+                    None => match decode_audio_file(&sample.source_path) {
+                        Ok(a) => {
+                            cache.write().insert(sample.source_path.clone(), a.clone());
+                            a
+                        }
+                        Err(e) => {
+                            *export_status.lock() = ExportProgress::Error(format!(
+                                "Failed to decode {}: {e}",
+                                sample.clean_name
+                            ));
+                            return;
+                        }
+                    },
+                };
+
+                let file_name = if options.pad_numbered {
+                    format!("{:02}_{}.wav", idx + 1, sample.clean_name)
+                } else {
+                    format!("{}.wav", sample.clean_name)
+                };
+
+                let dest_file = target_dir.join(file_name);
+                if let Err(e) = export_conformed_wav(&audio, &dest_file, &options) {
+                    *export_status.lock() = ExportProgress::Error(format!(
+                        "Failed to export {}: {e}",
+                        sample.clean_name
+                    ));
+                    return;
+                }
+
+                success_count += 1;
+            }
+
+            *export_status.lock() = ExportProgress::Success(format!(
+                "Exported {success_count} WAVs to {rel_import_path}/{target_folder_name}!"
+            ));
         });
+    }
 }
 
-fn handle_keyboard_shortcuts(ui: &mut Ui, state: &mut CrateState, preview_player: &PreviewPlayer) {
-    let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    if esc_pressed && !state.search_filter.is_empty() {
-        state.search_filter.clear();
-    }
+/// Pure multi-breakpoint render function for Sample Crate (`Browser` + `Staged` + `Waveform`).
+pub fn render_crate_view(
+    frame: &mut Frame,
+    area: Rect,
+    state: &CrateState,
+    (browser_list_state, table_state): (&mut ListState, &mut TableState),
+    preview_player: &PreviewPlayer,
+    theme: &Theme,
+    hit_areas: &mut HitAreas,
+) {
+    hit_areas.browser_list = None;
+    hit_areas.sample_table = None;
+    hit_areas.waveform = None;
 
-    // Safeguard: Never trigger transport or delete actions when user is typing in a text field
-    if ui.ctx().egui_wants_keyboard_input() {
+    if area.width < 12 || area.height < 6 {
         return;
     }
 
-    let space_pressed = ui.input(|i| i.key_pressed(egui::Key::Space));
-    let down_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
-    let up_pressed = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
-    let ctrl_held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-    let del_pressed =
-        ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
+    let browser_focused = state.active_pane == CratePane::Browser;
 
-    let n_samples = state.staged_samples.len();
-
-    if ctrl_held {
-        if down_pressed
-            && let Some(idx) = state.selected_index
-            && idx + 1 < n_samples
-        {
-            state.staged_samples.swap(idx, idx + 1);
-            state.selected_index = Some(idx + 1);
-        }
-        if up_pressed
-            && let Some(idx) = state.selected_index
-            && idx > 0
-        {
-            state.staged_samples.swap(idx, idx - 1);
-            state.selected_index = Some(idx - 1);
-        }
+    if area.width >= 84 {
+        // Wide: yazi-style 42% Files | 58% Staged Crate + Waveform
+        let cols = Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(area);
+        hit_areas.browser_list = render_file_browser(
+            frame,
+            cols[0],
+            &state.browser,
+            browser_list_state,
+            browser_focused,
+            "FILES",
+            theme,
+        );
+        render_staged_column(
+            frame,
+            cols[1],
+            state,
+            table_state,
+            preview_player,
+            theme,
+            hit_areas,
+        );
+    } else if area.height >= 24 {
+        // Tall-Narrow: stacked 45% Files | 55% Staged Crate
+        let rows =
+            Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)]).split(area);
+        hit_areas.browser_list = render_file_browser(
+            frame,
+            rows[0],
+            &state.browser,
+            browser_list_state,
+            browser_focused,
+            "FILES",
+            theme,
+        );
+        render_staged_column(
+            frame,
+            rows[1],
+            state,
+            table_state,
+            preview_player,
+            theme,
+            hit_areas,
+        );
     } else {
-        if down_pressed && n_samples > 0 {
-            preview_player.stop();
-            state.selected_index = Some(match state.selected_index {
-                Some(idx) => (idx + 1).min(n_samples - 1),
-                None => 0,
-            });
-        }
-
-        if up_pressed && n_samples > 0 {
-            preview_player.stop();
-            state.selected_index = Some(match state.selected_index {
-                Some(idx) => idx.saturating_sub(1),
-                None => 0,
-            });
-        }
-    }
-
-    if del_pressed
-        && let Some(idx) = state.selected_index
-        && idx < state.staged_samples.len()
-    {
-        preview_player.stop();
-        state.staged_samples.remove(idx);
-        if state.staged_samples.is_empty() {
-            state.selected_index = None;
-        } else {
-            state.selected_index = Some(idx.min(state.staged_samples.len() - 1));
-        }
-    }
-
-    if space_pressed
-        && let Some(idx) = state.selected_index
-        && let Some(sample) = state.staged_samples.get(idx)
-    {
-        if preview_player.is_playing() {
-            preview_player.stop();
-        } else {
-            let path = sample.source_path.clone();
-            let cache = Arc::clone(&state.decoded_cache);
-
-            let audio = {
-                let read = cache.read();
-                read.get(&path).cloned()
-            };
-
-            let audio_to_play = audio.unwrap_or_else(|| match decode_audio_file(&path) {
-                Ok(decoded) => {
-                    cache.write().insert(path, decoded.clone());
-                    decoded
-                }
-                Err(e) => {
-                    error!("Failed to decode for preview: {e}");
-                    DecodedAudio {
-                        channels: 1,
-                        sample_rate: 48000,
-                        samples: vec![Vec::new()],
-                    }
-                }
-            });
-
-            if !audio_to_play.samples.is_empty() && !audio_to_play.samples[0].is_empty() {
-                preview_player.play(audio_to_play);
+        // Compact: full viewport dedicated to whichever pane is focused (`Tab` switches)
+        match state.active_pane {
+            CratePane::Browser => {
+                hit_areas.browser_list = render_file_browser(
+                    frame,
+                    area,
+                    &state.browser,
+                    browser_list_state,
+                    true,
+                    "FILES (Tab: Crate)",
+                    theme,
+                );
+            }
+            CratePane::Staged => {
+                render_staged_column(
+                    frame,
+                    area,
+                    state,
+                    table_state,
+                    preview_player,
+                    theme,
+                    hit_areas,
+                );
             }
         }
     }
 }
 
-pub fn render_global_sd_pill(ui: &mut Ui, state: &mut CrateState) {
-    let mut eject_mount: Option<(PathBuf, Option<String>)> = None;
-    let mut browse_folder: Option<PathBuf> = None;
-    let mut mount_candidate_dev: Option<String> = None;
-    let mut needs_refresh = false;
-    let is_exporting = state.export_status.lock().is_exporting();
+fn render_staged_column(
+    frame: &mut Frame,
+    area: Rect,
+    state: &CrateState,
+    table_state: &mut TableState,
+    preview_player: &PreviewPlayer,
+    theme: &Theme,
+    hit_areas: &mut HitAreas,
+) {
+    let selected_sample = state.selected_sample();
+    let export_progress = state.export_status.lock().clone();
+    let gauge_h: u16 = u16::from(export_progress.is_exporting());
 
-    ui.horizontal(|ui| {
-        if let Some(ref sd) = state.detected_sd {
-            ui.label(RichText::new("●").color(RolandTheme::METER_GREEN).size(9.0));
-            ui.label(
-                RichText::new(format!("SD: {}", sd.label))
-                    .color(RolandTheme::TEXT_PRIMARY)
-                    .strong()
-                    .monospace()
-                    .size(9.5),
-            );
-            ui.label(
-                RichText::new(format!("({})", sd.free_space_formatted()))
-                    .color(RolandTheme::TEXT_MUTED)
-                    .size(9.0),
-            );
+    let waveform_h: u16 = if selected_sample.is_none() || area.height < 14 {
+        0
+    } else if state.auto_chop_enabled && area.height >= 17 {
+        7
+    } else {
+        6
+    };
 
-            if sd.is_read_only {
-                ui.label(
-                    RichText::new("[LOCKED]")
-                        .color(RolandTheme::METER_RED)
-                        .strong()
-                        .monospace()
-                        .size(9.0),
-                );
-            }
+    let chunks = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(waveform_h),
+        Constraint::Length(gauge_h),
+    ])
+    .split(area);
 
-            let eject_btn = ui.add_enabled(
-                !is_exporting,
-                egui::Button::new(
-                    RichText::new("⏏ Eject")
-                        .color(RolandTheme::TEXT_PRIMARY)
-                        .size(9.5),
-                )
-                .small(),
-            );
-            if eject_btn.clicked() {
-                eject_mount = Some((sd.mount_path.clone(), sd.device_node.clone()));
-            }
-        } else if let Some(unmounted) = state.unmounted_cards.first() {
-            ui.label(
-                RichText::new("○")
-                    .color(RolandTheme::ACCENT_AMBER)
-                    .size(9.0),
-            );
-            ui.label(
-                RichText::new(format!("CARD: {}", unmounted.label))
-                    .color(RolandTheme::ACCENT_AMBER)
-                    .monospace()
-                    .size(9.5),
-            );
+    render_staged_table(
+        frame,
+        chunks[0],
+        state,
+        table_state,
+        preview_player,
+        theme,
+        hit_areas,
+    );
 
-            if ui
-                .small_button("Mount")
-                .on_hover_text("Mount via udisks2")
-                .clicked()
-            {
-                mount_candidate_dev = Some(unmounted.device_node.clone());
-            }
+    if let Some(sample) = selected_sample
+        && waveform_h > 0
+    {
+        render_waveform_pane(
+            frame,
+            chunks[1],
+            state,
+            sample,
+            preview_player,
+            theme,
+            hit_areas,
+        );
+    }
 
-            if ui.small_button("Browse").clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
-            {
-                browse_folder = Some(path);
-            }
+    if let ExportProgress::Exporting {
+        current,
+        total,
+        current_name,
+    } = export_progress
+        && gauge_h > 0
+    {
+        let ratio = (current as f64 / total.max(1) as f64).clamp(0.0, 1.0);
+        let clean_item = sanitize_display(&current_name);
+        let gauge = Gauge::default()
+            .ratio(ratio)
+            .gauge_style(Style::default().fg(theme.accent).bg(theme.bg))
+            .label(format!(
+                "Conforming {current}/{total}: {clean_item} (Esc cancel)"
+            ));
+        frame.render_widget(gauge, chunks[2]);
+    }
+}
+
+fn render_staged_table(
+    frame: &mut Frame,
+    area: Rect,
+    state: &CrateState,
+    table_state: &mut TableState,
+    preview_player: &PreviewPlayer,
+    theme: &Theme,
+    hit_areas: &mut HitAreas,
+) {
+    let focused = state.active_pane == CratePane::Staged;
+    let count = state.staged_samples.len();
+    let kit = truncate_display(&state.target_folder_name, 16);
+    let title = if state.ingesting_count > 0 {
+        format!("CRATE ({count}) · {kit} · staging...")
+    } else {
+        format!("CRATE ({count}) · {kit}")
+    };
+
+    let block = theme.pane_block(
+        &title,
+        focused || state.input_mode == CrateInputMode::EditingFilter,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if state.staged_samples.is_empty() {
+        let v_center = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(3),
+            Constraint::Fill(1),
+        ])
+        .split(inner);
+        let empty = vec![
+            Line::from(Span::styled(
+                "Crate empty",
+                Style::default()
+                    .fg(theme.fg_secondary)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "Select files/folders on the left and press Enter or Space",
+                Style::default().fg(theme.fg_muted),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(empty).alignment(Alignment::Center),
+            v_center[1],
+        );
+        return;
+    }
+
+    let show_filter =
+        state.input_mode == CrateInputMode::EditingFilter || !state.search_filter.is_empty();
+    let rows = Layout::vertical([
+        Constraint::Length(u16::from(show_filter)),
+        Constraint::Fill(1),
+    ])
+    .split(inner);
+
+    if show_filter && rows[0].height > 0 {
+        let is_editing = state.input_mode == CrateInputMode::EditingFilter;
+        let cursor = if is_editing { "█" } else { "" };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("/ ", Style::default().fg(theme.accent_alt)),
+                Span::styled(
+                    format!("{}{}", sanitize_display(&state.search_filter), cursor),
+                    Style::default().fg(theme.fg),
+                ),
+            ])),
+            rows[0],
+        );
+    }
+
+    let visible_indices = state.filtered_indices();
+    let selected_orig = state.selected_index();
+    let selected_vis_pos =
+        selected_orig.and_then(|sel| visible_indices.iter().position(|&idx| idx == sel));
+    table_state.select(selected_vis_pos);
+
+    let table_w = rows[1].width;
+    let is_playing = preview_player.is_playing();
+
+    let table_rows = visible_indices.iter().map(|&idx| {
+        let sample = &state.staged_samples[idx];
+        let is_curr = selected_orig == Some(idx);
+
+        let pad_cell =
+            Cell::from(format!("{:02}", idx + 1)).style(Style::default().fg(theme.accent_alt));
+
+        let name_prefix = if is_curr && is_playing {
+            "▶ "
+        } else if is_curr {
+            "▸ "
         } else {
-            ui.label(
-                RichText::new("○ SD: None")
-                    .color(RolandTheme::TEXT_MUTED)
-                    .monospace()
-                    .size(9.0),
-            );
+            "  "
+        };
+        let clean_name = sanitize_display(&sample.clean_name);
+        let name_cell = Cell::from(format!("{name_prefix}{clean_name}")).style(
+            Style::default().fg(if is_curr {
+                theme.fg
+            } else {
+                theme.fg_secondary
+            }),
+        );
 
-            if ui.small_button("Browse").clicked()
-                && let Some(path) = rfd::FileDialog::new().pick_folder()
-            {
-                browse_folder = Some(path);
-            }
-        }
+        let (ch_str, ch_col) = if sample.is_mono {
+            ("MONO", theme.ok)
+        } else {
+            ("STEREO", theme.info)
+        };
+        let ch_cell = Cell::from(ch_str).style(Style::default().fg(ch_col));
+        let dur_cell =
+            Cell::from(sample.duration_formatted()).style(Style::default().fg(theme.fg_muted));
+        let peak_cell =
+            Cell::from(sample.peak_db_formatted()).style(Style::default().fg(theme.fg_muted));
 
-        if ui
-            .small_button("↻")
-            .on_hover_text("Rescan SD devices")
-            .clicked()
-        {
-            needs_refresh = true;
+        if table_w >= 46 {
+            Row::new(vec![pad_cell, name_cell, ch_cell, dur_cell, peak_cell])
+        } else if table_w >= 32 {
+            Row::new(vec![pad_cell, name_cell, ch_cell, dur_cell])
+        } else {
+            Row::new(vec![pad_cell, name_cell])
         }
     });
 
-    if needs_refresh {
-        state.force_refresh_sd();
-    }
-
-    if let Some(dev) = mount_candidate_dev {
-        match crate::sample_crate::sd_detector::mount_block_device(&dev) {
-            Ok(mount_path) => {
-                let import_path =
-                    crate::sample_crate::sd_detector::resolve_import_path(&mount_path);
-                state.detected_sd = crate::sample_crate::sd_detector::build_sd_info(
-                    &mount_path,
-                    &import_path,
-                    Some(&dev),
-                );
-                state.unmounted_cards.clear();
-                state.status_message = Some(("✓ SD Card mounted successfully.".into(), false));
-            }
-            Err(e) => {
-                state.status_message = Some((format!("Failed to mount {dev}: {e}"), true));
-            }
-        }
-    }
-
-    if let Some((mount, dev)) = eject_mount {
-        state.export_cancel_flag.store(true, Ordering::Relaxed);
-        match safe_eject(&mount, dev.as_deref()) {
-            Ok(_) => {
-                state.detected_sd = None;
-                state.status_message = Some(("✓ SD Card safely unmounted.".into(), false));
-                state.force_refresh_sd();
-            }
-            Err(err) => {
-                state.status_message = Some((format!("Eject failed: {err}"), true));
-            }
-        }
-    }
-
-    if let Some(path) = browse_folder {
-        let import_path = crate::sample_crate::sd_detector::resolve_import_path(&path);
-        state.detected_sd =
-            crate::sample_crate::sd_detector::build_sd_info(&path, &import_path, None);
-    }
-}
-
-fn open_add_files_dialog(state: &mut CrateState) {
-    let dialog = rfd::FileDialog::new()
-        .set_title("Select Audio Samples (Hold Ctrl or Shift to select multiple)")
-        .add_filter(
-            "Audio Files (*.wav, *.mp3, *.flac, *.aiff, *.ogg, *.opus)",
-            &[
-                "wav", "mp3", "flac", "aif", "aiff", "ogg", "opus", "m4a", "aac",
+    let (header, widths): (Row<'_>, Vec<Constraint>) = if table_w >= 46 {
+        (
+            Row::new(vec!["#", "  Sample", "CH", "Dur", "Peak"]),
+            vec![
+                Constraint::Length(3),
+                Constraint::Fill(1),
+                Constraint::Length(7),
+                Constraint::Length(6),
+                Constraint::Length(8),
             ],
         )
-        .add_filter("All Files (*.*)", &["*"]);
-
-    if let Some(files) = dialog.pick_files() {
-        for f in files {
-            state.ingest_path(&f);
-        }
-    }
-}
-
-fn open_add_folder_dialog(state: &mut CrateState) {
-    let dialog = rfd::FileDialog::new()
-        .set_title("Select Sample Pack Folder (Recursively imports all audio)");
-
-    if let Some(folder) = dialog.pick_folder() {
-        state.ingest_path(&folder);
-    }
-}
-
-fn render_staging_deck(ui: &mut Ui, state: &mut CrateState, preview_player: &PreviewPlayer) {
-    let count = state.staged_samples.len();
-    RolandTheme::rack_card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        RolandTheme::section_header(ui, "STAGED SAMPLES & AUDITION", |ui| {
-            if count > 0 {
-                if ui
-                    .button(RichText::new("Clear All").size(9.5).color(RolandTheme::METER_RED))
-                    .clicked()
-                {
-                    preview_player.stop();
-                    state.staged_samples.clear();
-                    state.selected_index = None;
-                }
-
-                if ui
-                    .button(RichText::new("+ Folder").size(9.5).color(RolandTheme::TEXT_PRIMARY))
-                    .clicked()
-                {
-                    open_add_folder_dialog(state);
-                }
-
-                if ui
-                    .button(RichText::new("+ Files").size(9.5).color(RolandTheme::TEXT_PRIMARY))
-                    .clicked()
-                {
-                    open_add_files_dialog(state);
-                }
-
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.search_filter)
-                        .hint_text("Filter...")
-                        .desired_width(75.0),
-                );
-
-                ui.label(
-                    RichText::new(format!("({count})"))
-                        .color(RolandTheme::TEXT_MUTED)
-                        .monospace()
-                        .size(9.5),
-                );
-            }
-        });
-            if state.staged_samples.is_empty() {
-                // Ingestion Bay Empty State
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(10, 11, 15))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(35, 38, 50)))
-                    .corner_radius(4.0)
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("STAGE SAMPLES FOR SP-404 CONFORM & EXPORT")
-                                    .color(RolandTheme::TEXT_PRIMARY)
-                                    .strong()
-                                    .size(11.5),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(
-                                    "Import audio files or folders to audition, normalize, and write to SD",
-                                )
-                                .color(RolandTheme::TEXT_SECONDARY)
-                                .size(10.0),
-                            );
-                            ui.add_space(8.0);
-
-                            ui.horizontal(|ui| {
-                                let available = ui.available_width();
-                                ui.add_space(((available - 240.0) / 2.0).max(0.0));
-                                if ui
-                                    .button(
-                                        RichText::new("+ Select Audio Files...")
-                                            .strong()
-                                            .size(10.5)
-                                            .color(RolandTheme::TEXT_PRIMARY),
-                                    )
-                                    .clicked()
-                                {
-                                    open_add_files_dialog(state);
-                                }
-                                if ui
-                                    .button(
-                                        RichText::new("+ Select Folder...")
-                                            .strong()
-                                            .size(10.5)
-                                            .color(RolandTheme::TEXT_PRIMARY),
-                                    )
-                                    .clicked()
-                                {
-                                    open_add_folder_dialog(state);
-                                }
-                            });
-                        });
-                    });
-            } else {
-                let filter_lower = state.search_filter.trim().to_lowercase();
-                let is_filtering = !filter_lower.is_empty();
-                let n_samples = state.staged_samples.len();
-
-                let mut action = CrateRowAction::None;
-                let selected = state.selected_index;
-
-                // Dynamically budget table scroll height based on whether a waveform/chop bar is docked
-                let reserved_bottom = if selected.is_some() {
-                    if state.auto_chop_enabled { 110.0 } else { 82.0 }
-                } else {
-                    0.0
-                };
-                let table_h = (ui.available_height() - reserved_bottom).max(80.0);
-
-                ui.scope(|ui| {
-                    ui.visuals_mut().selection.bg_fill = Color32::from_rgb(26, 32, 46);
-                    ui.visuals_mut().selection.stroke =
-                        Stroke::new(1.0, Color32::from_rgb(52, 64, 88));
-
-                    TableBuilder::new(ui)
-                        .striped(false)
-                        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .max_scroll_height(table_h)
-                        .sense(egui::Sense::click())
-                        .column(Column::exact(24.0))            // # (Pad index)
-                        .column(Column::exact(20.0))            // Reorder (↕)
-                        .column(Column::remainder().clip(true)) // Sample name & play icon
-                        .column(Column::exact(52.0))            // Format (MONO/STEREO)
-                        .column(Column::exact(44.0))            // Duration (0:02)
-                        .column(Column::exact(20.0))            // Remove (×)
-                        .header(18.0, |mut header| {
-                            header.col(|ui| {
-                                ui.label(
-                                    RichText::new("#")
-                                        .color(RolandTheme::TEXT_MUTED)
-                                        .size(9.0)
-                                        .monospace(),
-                                );
-                            });
-                            header.col(|ui| {
-                                ui.label(
-                                    RichText::new("↕")
-                                        .color(RolandTheme::TEXT_MUTED)
-                                        .size(9.0)
-                                        .monospace(),
-                                );
-                            });
-                            header.col(|ui| {
-                                ui.label(
-                                    RichText::new("SAMPLE NAME")
-                                        .color(RolandTheme::TEXT_MUTED)
-                                        .size(9.0)
-                                        .strong(),
-                                );
-                            });
-                            header.col(|ui| {
-                                ui.label(
-                                    RichText::new("FORMAT")
-                                        .color(RolandTheme::TEXT_MUTED)
-                                        .size(9.0)
-                                        .monospace(),
-                                );
-                            });
-                            header.col(|ui| {
-                                ui.label(
-                                    RichText::new("LENGTH")
-                                        .color(RolandTheme::TEXT_MUTED)
-                                        .size(9.0)
-                                        .monospace(),
-                                );
-                            });
-                            header.col(|_ui| {});
-                        })
-                        .body(|mut body| {
-                            for (idx, sample) in state.staged_samples.iter().enumerate() {
-                                if is_filtering
-                                    && !sample.clean_name.to_lowercase().contains(&filter_lower)
-                                {
-                                    continue;
-                                }
-
-                                let is_curr = selected == Some(idx);
-                                body.row(20.0, |mut row| {
-                                    row.set_selected(is_curr);
-
-                                    row.col(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:02}", idx + 1))
-                                                .color(if is_curr {
-                                                    RolandTheme::ACCENT_ORANGE
-                                                } else {
-                                                    RolandTheme::TEXT_MUTED
-                                                })
-                                                .monospace()
-                                                .size(9.5),
-                                        );
-                                    });
-
-                                    row.col(|ui| {
-                                        let reorder_btn = egui::Button::new(
-                                            RichText::new("↕").size(9.0),
-                                        )
-                                        .small();
-                                        let resp = ui.add_enabled(n_samples > 1, reorder_btn);
-                                        if resp.clicked() && idx > 0 {
-                                            action = CrateRowAction::MoveUp(idx);
-                                        } else if resp.secondary_clicked() && idx + 1 < n_samples {
-                                            action = CrateRowAction::MoveDown(idx);
-                                        }
-                                    });
-
-                                    row.col(|ui| {
-                                        if is_curr && preview_player.is_playing() {
-                                            ui.label(
-                                                RichText::new("▶")
-                                                    .color(RolandTheme::ACCENT_ORANGE)
-                                                    .size(9.5),
-                                            );
-                                        }
-                                        ui.label(
-                                            RichText::new(&sample.clean_name)
-                                                .color(if is_curr {
-                                                    Color32::WHITE
-                                                } else {
-                                                    RolandTheme::TEXT_PRIMARY
-                                                })
-                                                .size(10.5),
-                                        );
-                                    });
-
-                                    row.col(|ui| {
-                                        let (chan_text, chan_color) = if sample.is_mono {
-                                            ("MONO", RolandTheme::METER_GREEN)
-                                        } else {
-                                            ("STEREO", Color32::from_rgb(0, 180, 216))
-                                        };
-                                        ui.label(
-                                            RichText::new(chan_text)
-                                                .color(chan_color)
-                                                .size(8.5)
-                                                .monospace(),
-                                        );
-                                    });
-
-                                    row.col(|ui| {
-                                        ui.label(
-                                            RichText::new(sample.duration_formatted())
-                                                .color(RolandTheme::TEXT_SECONDARY)
-                                                .size(9.5),
-                                        );
-                                    });
-
-                                    row.col(|ui| {
-                                        if ui
-                                            .button(
-                                                RichText::new("×")
-                                                    .color(RolandTheme::TEXT_MUTED)
-                                                    .size(10.0),
-                                            )
-                                            .clicked()
-                                        {
-                                            action = CrateRowAction::Remove(idx);
-                                        }
-                                    });
-
-                                    if row.response().clicked() && state.selected_index != Some(idx)
-                                    {
-                                        action = CrateRowAction::Select(idx);
-                                    }
-                                });
-                            }
-                        });
-                });
-
-                match action {
-                    CrateRowAction::Select(idx) => {
-                        preview_player.stop();
-                        state.selected_index = Some(idx);
-                    }
-                    CrateRowAction::MoveUp(idx) if idx > 0 => {
-                        state.staged_samples.swap(idx, idx - 1);
-                        state.selected_index = Some(idx - 1);
-                    }
-                    CrateRowAction::MoveDown(idx) if idx + 1 < state.staged_samples.len() => {
-                        state.staged_samples.swap(idx, idx + 1);
-                        state.selected_index = Some(idx + 1);
-                    }
-                    CrateRowAction::Remove(idx) => {
-                        preview_player.stop();
-                        state.staged_samples.remove(idx);
-                        if state.staged_samples.is_empty() {
-                            state.selected_index = None;
-                        } else if let Some(curr) = state.selected_index {
-                            state.selected_index = Some(curr.min(state.staged_samples.len() - 1));
-                        }
-                    }
-                    _ => {}
-                }
-
-                // Docked Waveform Strip & Auto-Chop
-                if let Some(idx) = state.selected_index
-                    && let Some(sample) = state.staged_samples.get(idx).cloned()
-                {
-                    ui.add_space(3.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("SELECTED: {}.wav", sample.clean_name))
-                                .color(RolandTheme::TEXT_PRIMARY)
-                                .size(9.5)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{} | {}",
-                                sample.peak_db_formatted(),
-                                sample.duration_formatted()
-                            ))
-                            .color(RolandTheme::TEXT_MUTED)
-                            .size(9.0),
-                        );
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .selectable_label(
-                                    state.auto_chop_enabled,
-                                    RichText::new("✂ Auto-Chop")
-                                        .size(9.0)
-                                        .color(if state.auto_chop_enabled {
-                                            RolandTheme::TEXT_ON_ACCENT
-                                        } else {
-                                            RolandTheme::ACCENT_CYAN
-                                        })
-                                        .strong(),
-                                )
-                                .on_hover_text(
-                                    "Slice loop into numbered WAV files (01_..16_) for SP-404 pads",
-                                )
-                                .clicked()
-                            {
-                                state.auto_chop_enabled = !state.auto_chop_enabled;
-                            }
-                        });
-                    });
-
-                    let ensure_decoded = |path: &Path,
-                                          cache: &Arc<RwLock<HashMap<PathBuf, DecodedAudio>>>| {
-                        if let Some(cached) = cache.read().get(path).cloned() {
-                            return Some(cached);
-                        }
-                        match decode_audio_file(path) {
-                            Ok(decoded) => {
-                                cache.write().insert(path.to_path_buf(), decoded.clone());
-                                Some(decoded)
-                            }
-                            Err(e) => {
-                                error!("Failed to decode sample: {e}");
-                                None
-                            }
-                        }
-                    };
-
-                    let (slice_frames, slice_ratios) = if state.auto_chop_enabled
-                        && let Some(decoded) =
-                            ensure_decoded(&sample.source_path, &state.decoded_cache)
-                    {
-                        let mode = if state.chop_even_grid {
-                            ChopMode::EvenGrid
-                        } else {
-                            ChopMode::Transient {
-                                sensitivity: state.chop_sensitivity,
-                            }
-                        };
-                        let frames = compute_slice_frames(&decoded, state.chop_slice_count, mode);
-                        let ratios = slice_frames_to_ratios(&decoded, &frames);
-                        (frames, ratios)
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
-
-                    let is_playing = preview_player.is_playing();
-                    let progress = preview_player.progress();
-                    let (_resp, seek_ratio) = WaveformView::new(
-                        &sample.waveform_overview,
-                        is_playing,
-                        progress,
-                    )
-                    .slice_markers(&slice_ratios)
-                    .show(ui);
-
-                    if let Some(ratio) = seek_ratio
-                        && let Some(audio_to_play) =
-                            ensure_decoded(&sample.source_path, &state.decoded_cache)
-                        && !audio_to_play.samples.is_empty()
-                        && !audio_to_play.samples[0].is_empty()
-                    {
-                        preview_player.play_at(audio_to_play, ratio);
-                    }
-
-                    if state.auto_chop_enabled {
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("SLICES:")
-                                    .size(9.0)
-                                    .color(RolandTheme::ACCENT_CYAN)
-                                    .monospace()
-                                    .strong(),
-                            );
-                            for &cnt in &[4usize, 8, 12, 16] {
-                                if ui
-                                    .selectable_label(
-                                        state.chop_slice_count == cnt,
-                                        RichText::new(format!("{cnt}")).size(9.0).monospace(),
-                                    )
-                                    .clicked()
-                                {
-                                    state.chop_slice_count = cnt;
-                                }
-                            }
-
-                            ui.checkbox(
-                                &mut state.chop_even_grid,
-                                RichText::new("Even Grid").size(9.0),
-                            );
-
-                            if !state.chop_even_grid {
-                                ui.spacing_mut().slider_width = 50.0;
-                                ui.add(
-                                    egui::Slider::new(&mut state.chop_sensitivity, 0.1..=0.95)
-                                        .show_value(false)
-                                        .trailing_fill(true),
-                                );
-                            }
-
-                            let can_chop_sd = state
-                                .detected_sd
-                                .as_ref()
-                                .is_some_and(|sd| !sd.is_read_only);
-                            if ui
-                                .add_enabled(
-                                    can_chop_sd,
-                                    egui::Button::new(
-                                        RichText::new(format!(
-                                            "⚡ Export {} Slices",
-                                            slice_frames.len()
-                                        ))
-                                        .size(9.0)
-                                        .color(if can_chop_sd {
-                                            RolandTheme::ACCENT_ORANGE
-                                        } else {
-                                            RolandTheme::TEXT_MUTED
-                                        })
-                                        .strong(),
-                                    )
-                                    .small(),
-                                )
-                                .clicked()
-                                && let Some(ref sd) = state.detected_sd
-                                && let Some(decoded) =
-                                    ensure_decoded(&sample.source_path, &state.decoded_cache)
-                            {
-                                let dest_dir = sd.import_path.join(&state.target_folder_name);
-                                match export_chopped_slices(
-                                    &decoded,
-                                    &slice_frames,
-                                    &sample.clean_name,
-                                    &dest_dir,
-                                    &state.options,
-                                ) {
-                                    Ok(written) => {
-                                        state.status_message = Some((
-                                            format!(
-                                                "✓ Exported {} slices to {}/",
-                                                written.len(),
-                                                state.target_folder_name
-                                            ),
-                                            false,
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        state.status_message =
-                                            Some((format!("Auto-chop export error: {e}"), true));
-                                    }
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-        });
-}
-
-fn render_export_deck(ui: &mut Ui, state: &mut CrateState) {
-    let export_progress = state.export_status.lock().clone();
-    let is_exporting = export_progress.is_exporting();
-
-    let (has_sd, is_ro, free_bytes, target_prefix_label) = if let Some(ref sd) = state.detected_sd {
+    } else if table_w >= 32 {
         (
-            true,
-            sd.is_read_only,
-            sd.free_bytes,
-            format!("IMPORT/{}/", state.target_folder_name),
+            Row::new(vec!["#", "  Sample", "CH", "Dur"]),
+            vec![
+                Constraint::Length(3),
+                Constraint::Fill(1),
+                Constraint::Length(7),
+                Constraint::Length(6),
+            ],
         )
     } else {
         (
-            false,
-            false,
-            0,
-            format!("IMPORT/{}/", state.target_folder_name),
+            Row::new(vec!["#", "  Sample"]),
+            vec![Constraint::Length(3), Constraint::Fill(1)],
         )
     };
 
-    let total_duration: f32 = state.staged_samples.iter().map(|s| s.duration_secs).sum();
-    let req_bytes = (total_duration * 192_000.0 * 1.05) as u64;
-    let is_space_insufficient =
-        has_sd && !state.staged_samples.is_empty() && free_bytes < req_bytes;
+    let table = Table::new(table_rows, widths)
+        .header(
+            header.style(
+                Style::default()
+                    .fg(theme.fg_muted)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .highlight_style(theme.selected_row_style(focused));
 
-    let clean_folder = state.target_folder_name.trim().to_string();
-    let is_folder_valid = !clean_folder.is_empty()
-        && clean_folder.len() <= 16
-        && !clean_folder
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
-
-    RolandTheme::rack_card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        RolandTheme::section_header(ui, "CONFORM & SD EXPORT (16-BIT / 48kHz WAV)", |ui| {
-            ui.label(
-                RichText::new(&target_prefix_label)
-                    .size(9.5)
-                    .color(RolandTheme::TEXT_MUTED)
-                    .monospace(),
-            );
+    if rows[1].height > 1 {
+        hit_areas.sample_table = Some(Rect {
+            x: rows[1].x,
+            y: rows[1].y + 1,
+            width: rows[1].width,
+            height: rows[1].height - 1,
         });
+    }
 
-        RolandTheme::form_grid(ui, "crate_export_grid", |ui| {
-            // Row 1: Target Kit
-            RolandTheme::grid_label(ui, "TARGET KIT");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    !is_exporting,
-                    egui::TextEdit::singleline(&mut state.target_folder_name).desired_width(120.0),
-                );
-
-                let is_duplicate = state
-                    .detected_sd
-                    .as_ref()
-                    .map(|sd| sd.existing_kits.contains(&state.target_folder_name))
-                    .unwrap_or(false);
-
-                if is_duplicate {
-                    ui.label(
-                        RichText::new("[Folder Exists]")
-                            .color(RolandTheme::ACCENT_AMBER)
-                            .monospace()
-                            .size(9.5),
-                    );
-                }
-            });
-            ui.end_row();
-
-            // Row 2: DSP Options
-            RolandTheme::grid_label(ui, "AUDIO DSP");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    !is_exporting,
-                    egui::Checkbox::new(&mut state.options.normalize_peak, "Normalize (-0.5dB)"),
-                );
-                ui.add_enabled(
-                    !is_exporting,
-                    egui::Checkbox::new(&mut state.options.trim_start_silence, "Trim Silence"),
-                );
-                ui.add_enabled(
-                    !is_exporting,
-                    egui::Checkbox::new(&mut state.options.micro_fades, "De-Click"),
-                );
-                ui.add_enabled(
-                    !is_exporting,
-                    egui::Checkbox::new(&mut state.options.tpdf_dither, "TPDF Dither"),
-                );
-            });
-            ui.end_row();
-
-            // Row 3: Pad Order
-            RolandTheme::grid_label(ui, "PAD ORDER");
-            ui.horizontal(|ui| {
-                ui.add_enabled(
-                    !is_exporting,
-                    egui::Checkbox::new(&mut state.options.pad_numbered, "Prefix 01–16"),
-                );
-                let hint = if state.options.pad_numbered {
-                    "Maps files sequentially onto Pads 1-16 on import"
-                } else {
-                    "Preserves original filenames for general browsing"
-                };
-                ui.label(RichText::new(hint).color(RolandTheme::TEXT_MUTED).size(9.0));
-            });
-            ui.end_row();
-        });
-
-        ui.add_space(4.0);
-
-        // Preflight diagnostic warnings
-        if is_ro {
-            ui.label(
-                RichText::new("● CANNOT WRITE: SD CARD IS READ-ONLY (Check LOCK switch)")
-                    .color(RolandTheme::METER_RED)
-                    .monospace()
-                    .size(9.5),
-            );
-        } else if is_space_insufficient {
-            ui.label(
-                RichText::new(format!(
-                    "● INSUFFICIENT CARD SPACE: Requires ~{:.1} MB",
-                    req_bytes as f64 / 1_048_576.0
-                ))
-                .color(RolandTheme::METER_RED)
-                .monospace()
-                .size(9.5),
-            );
-        } else if !is_folder_valid && !clean_folder.is_empty() {
-            ui.label(
-                RichText::new("● Kit name must be 1-16 chars without special symbols")
-                    .color(RolandTheme::METER_RED)
-                    .monospace()
-                    .size(9.5),
-            );
-        }
-
-        // Primary Action Button
-        let can_export = !is_exporting
-            && !state.staged_samples.is_empty()
-            && is_folder_valid
-            && has_sd
-            && !is_ro
-            && !is_space_insufficient;
-
-        match export_progress {
-            ExportProgress::Exporting {
-                current,
-                total,
-                current_name,
-            } => {
-                ui.ctx().request_repaint();
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Spinner::new()
-                            .size(12.0)
-                            .color(RolandTheme::ACCENT_ORANGE),
-                    );
-                    ui.label(
-                        RichText::new(format!("Exporting {current}/{total} conformed WAVs..."))
-                            .strong()
-                            .color(RolandTheme::ACCENT_ORANGE)
-                            .size(10.0),
-                    );
-                });
-                ui.add_space(2.0);
-                let progress = if total > 0 {
-                    current as f32 / total as f32
-                } else {
-                    0.0
-                };
-                ui.add(
-                    egui::ProgressBar::new(progress)
-                        .text(format!("{current}/{total} ({current_name})"))
-                        .animate(true),
-                );
-            }
-            ExportProgress::Success(ref msg) => {
-                ui.horizontal(|ui| {
-                    render_export_button(ui, can_export, state);
-                    ui.label(
-                        RichText::new(msg)
-                            .color(RolandTheme::METER_GREEN)
-                            .size(10.0),
-                    );
-                });
-            }
-            ExportProgress::Error(ref err) => {
-                ui.horizontal(|ui| {
-                    render_export_button(ui, can_export, state);
-                    ui.label(
-                        RichText::new(format!("Error: {err}"))
-                            .color(RolandTheme::METER_RED)
-                            .size(10.0),
-                    );
-                });
-            }
-            ExportProgress::Idle => {
-                ui.horizontal(|ui| {
-                    render_export_button(ui, can_export, state);
-                    if let Some((ref msg, is_err)) = state.status_message {
-                        let col = if is_err {
-                            RolandTheme::METER_RED
-                        } else {
-                            RolandTheme::METER_GREEN
-                        };
-                        ui.label(RichText::new(msg).color(col).size(10.0));
-                    }
-                });
-            }
-        }
-    });
+    frame.render_stateful_widget(table, rows[1], table_state);
 }
 
-fn render_export_button(ui: &mut Ui, can_export: bool, state: &mut CrateState) {
-    let is_ro = state
-        .detected_sd
-        .as_ref()
-        .map(|sd| sd.is_read_only)
-        .unwrap_or(false);
-    let btn_text = if state.detected_sd.is_none() {
-        "No SD Card Mounted"
-    } else if is_ro {
-        "SD Card is Read-Only"
-    } else if state.staged_samples.is_empty() {
-        "Stage Samples to Export"
+fn render_waveform_pane(
+    frame: &mut Frame,
+    area: Rect,
+    state: &CrateState,
+    sample: &StagedSample,
+    preview_player: &PreviewPlayer,
+    theme: &Theme,
+    hit_areas: &mut HitAreas,
+) {
+    let clean_name = sanitize_display(&sample.clean_name);
+    let title = format!(
+        "{clean_name}.wav · {} · {} · {}Hz/{}ch",
+        sample.peak_db_formatted(),
+        sample.duration_formatted(),
+        sample.sample_rate,
+        sample.channels,
+    );
+    let block = theme.pane_block(&title, false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = if state.auto_chop_enabled && inner.height >= 2 {
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner)
     } else {
-        "CONFORM & WRITE TO SD (16-BIT / 48kHz)"
+        Layout::vertical([Constraint::Fill(1)]).split(inner)
     };
 
-    let btn_width = ui.available_width();
-    let export_btn = egui::Button::new(
-        RichText::new(btn_text)
-            .strong()
-            .monospace()
-            .size(10.5)
-            .color(if can_export {
-                RolandTheme::TEXT_ON_ACCENT
+    let slice_ratios: &[f32] = if state.auto_chop_enabled
+        && state.cached_slice_path.as_ref() == Some(&sample.source_path)
+    {
+        &state.cached_slice_ratios
+    } else {
+        &[]
+    };
+
+    if rows[0].height > 0 {
+        hit_areas.waveform = Some(rows[0]);
+        frame.render_widget(
+            WaveformWidget::new(
+                &sample.waveform_overview,
+                preview_player.is_playing(),
+                preview_player.progress(),
+                slice_ratios,
+                theme,
+            ),
+            rows[0],
+        );
+    }
+
+    if state.auto_chop_enabled && rows.len() > 1 && rows[1].height > 0 {
+        let mode_str = if state.chop_even_grid {
+            "Even Grid".to_string()
+        } else {
+            format!("Transient ({:.2})", state.chop_sensitivity)
+        };
+        let status_str = if state.slices_loading {
+            "calculating…".to_string()
+        } else {
+            let cnt = if state.cached_slice_path.as_ref() == Some(&sample.source_path) {
+                state.cached_slice_frames.len()
             } else {
-                RolandTheme::TEXT_MUTED
+                state.chop_slice_count
+            };
+            format!("{cnt} slices")
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("Auto-Chop: {status_str}"),
+                    Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" · {mode_str} · "),
+                    Style::default().fg(theme.fg_secondary),
+                ),
+                theme.key_span("[/]"),
+                theme.label_span(" count  "),
+                theme.key_span("g"),
+                theme.label_span(" mode  "),
+                theme.key_span("-/+"),
+                theme.label_span(" sens  "),
+                theme.key_span("X"),
+                theme.label_span(" export slices"),
+            ])),
+            rows[1],
+        );
+    }
+}
+
+/// Renders the centered Conform & Export modal opened with `w` on Sample Crate.
+pub fn render_export_modal(frame: &mut Frame, area: Rect, state: &CrateState, theme: &Theme) {
+    let w = 58.min(area.width.saturating_sub(2)).max(24);
+    let h = 13.min(area.height.saturating_sub(2)).max(9);
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+
+    frame.render_widget(Clear, popup);
+    let block = theme.modal_block("CONFORM & SD EXPORT (48kHz / 16-BIT)");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    // Top SD destination summary
+    let clean_kit = sanitize_display(&state.target_folder_name);
+    let target_line = match &state.detected_sd {
+        Some(sd) => {
+            let ro = if sd.is_read_only { " [READ-ONLY]" } else { "" };
+            let dup = if sd.existing_kits.contains(&state.target_folder_name) {
+                " [exists]"
+            } else {
+                ""
+            };
+            format!(
+                "SD: {} ({}) -> {}/{clean_kit}/{ro}{dup}",
+                sanitize_display(&sd.label),
+                sd.free_space_formatted(),
+                sanitize_display(&sd.relative_import_path())
+            )
+        }
+        None => format!("No SD mounted -> IMPORT/{clean_kit}/ (press B to choose folder)"),
+    };
+    if rows[0].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_display(&target_line, rows[0].width as usize),
+                Style::default().fg(if state.detected_sd.is_some() {
+                    theme.ok
+                } else {
+                    theme.warn
+                }),
+            )),
+            rows[0],
+        );
+    }
+
+    // Parameter list
+    let is_editing_kit = state.input_mode == CrateInputMode::EditingKitName;
+    let kit_val = if is_editing_kit {
+        format!("{clean_kit}█")
+    } else {
+        clean_kit
+    };
+    let toggle_str = |b: bool| if b { "[x] On" } else { "[ ] Off" };
+
+    let items = vec![
+        export_list_row(
+            state.export_focus == ExportField::KitName,
+            "Kit Name",
+            &kit_val,
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::Normalize,
+            "Normalize",
+            &format!("{} (-0.5 dBFS)", toggle_str(state.options.normalize_peak)),
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::TrimSilence,
+            "Trim Start",
+            toggle_str(state.options.trim_start_silence),
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::MicroFades,
+            "De-Click",
+            toggle_str(state.options.micro_fades),
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::TpdfDither,
+            "TPDF Dither",
+            toggle_str(state.options.tpdf_dither),
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::PadPrefix,
+            "Pad Prefix",
+            &format!("{} (01-16)", toggle_str(state.options.pad_numbered)),
+            theme,
+        ),
+        {
+            let sel = state.export_focus == ExportField::StartExport;
+            let prefix = if sel { "▸ " } else { "  " };
+            let can = state.can_export();
+            let text = if can {
+                format!(
+                    "Write {} WAVs to SD now (Enter)",
+                    state.staged_samples.len()
+                )
+            } else if state.detected_sd.is_none() {
+                "Blocked: mount or browse SD folder first".to_string()
+            } else {
+                "Blocked: stage samples or unlock SD".to_string()
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(theme.accent)),
+                Span::styled(
+                    text,
+                    Style::default()
+                        .fg(if can { theme.accent } else { theme.fg_muted })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]))
+        },
+    ];
+
+    let mut list_state = ListState::default();
+    list_state.select(Some(state.export_focus.index()));
+    let list = List::new(items).highlight_style(theme.selected_row_style(true));
+    frame.render_stateful_widget(list, rows[1], &mut list_state);
+
+    if rows[2].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                theme.key_span("j/k"),
+                theme.label_span(" select  "),
+                theme.key_span("Space/Enter"),
+                theme.label_span(" toggle/write  "),
+                theme.key_span("e"),
+                theme.label_span(" rename  "),
+                theme.key_span("Esc"),
+                theme.label_span(" close"),
+            ])),
+            rows[2],
+        );
+    }
+}
+
+fn export_list_row<'a>(selected: bool, label: &str, value: &str, theme: &Theme) -> ListItem<'a> {
+    let prefix = if selected { "▸ " } else { "  " };
+    ListItem::new(Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{label:<13}"),
+            Style::default().fg(if selected {
+                theme.fg
+            } else {
+                theme.fg_secondary
             }),
-    )
-    .fill(if can_export {
-        RolandTheme::ACCENT_ORANGE
-    } else {
-        Color32::from_rgb(24, 26, 34)
-    })
-    .min_size(Vec2::new(btn_width, 24.0));
-
-    if ui.add_enabled(can_export, export_btn).clicked() {
-        execute_export(state);
-    }
-}
-
-fn execute_export(state: &mut CrateState) {
-    let Some(ref sd) = state.detected_sd else {
-        return;
-    };
-
-    let target_dir = sd.import_path.join(&state.target_folder_name);
-    let options = state.options.clone();
-    let samples = state.staged_samples.clone();
-    let cache = Arc::clone(&state.decoded_cache);
-    let export_status = Arc::clone(&state.export_status);
-    let target_folder_name = state.target_folder_name.clone();
-    let rel_import_path = sd.relative_import_path();
-
-    state.export_cancel_flag.store(false, Ordering::Relaxed);
-    let cancel_flag = Arc::clone(&state.export_cancel_flag);
-
-    *export_status.lock() = ExportProgress::Exporting {
-        current: 0,
-        total: samples.len(),
-        current_name: "Starting export...".to_string(),
-    };
-
-    std::thread::spawn(move || {
-        let total = samples.len();
-        let mut success_count = 0;
-
-        for (idx, sample) in samples.iter().enumerate() {
-            if cancel_flag.load(Ordering::Relaxed) {
-                *export_status.lock() = ExportProgress::Idle;
-                return;
-            }
-
-            *export_status.lock() = ExportProgress::Exporting {
-                current: idx + 1,
-                total,
-                current_name: sample.clean_name.clone(),
-            };
-
-            let audio_res = {
-                let cache_read = cache.read();
-                cache_read.get(&sample.source_path).cloned()
-            };
-
-            let audio = match audio_res {
-                Some(a) => a,
-                None => match decode_audio_file(&sample.source_path) {
-                    Ok(a) => {
-                        cache.write().insert(sample.source_path.clone(), a.clone());
-                        a
-                    }
-                    Err(e) => {
-                        *export_status.lock() = ExportProgress::Error(format!(
-                            "Failed to decode {}: {e}",
-                            sample.clean_name
-                        ));
-                        return;
-                    }
-                },
-            };
-
-            let file_name = if options.pad_numbered {
-                format!("{:02}_{}.wav", idx + 1, sample.clean_name)
-            } else {
-                format!("{}.wav", sample.clean_name)
-            };
-
-            let dest_file = target_dir.join(file_name);
-            if let Err(e) = export_conformed_wav(&audio, &dest_file, &options) {
-                *export_status.lock() =
-                    ExportProgress::Error(format!("Failed to export {}: {e}", sample.clean_name));
-                return;
-            }
-
-            success_count += 1;
-        }
-
-        *export_status.lock() = ExportProgress::Success(format!(
-            "✓ Exported {success_count} WAVs to {rel_import_path}/{target_folder_name}!"
-        ));
-    });
+        ),
+        Span::styled(value.to_string(), Style::default().fg(theme.info)),
+    ]))
 }

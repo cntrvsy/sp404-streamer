@@ -1,12 +1,15 @@
-//! Immediate-mode graphical user interface built with egui.
-//! Provides the Roland SP-404MKII styled desktop HUD, dual stereo VU meters with peak hold,
-//! live output sink dropdown selection, and local monitor mute controls.
+//! Native Ratatui & Crossterm TUI (TEA Architecture).
+//! Provides the Roland SP-404MKII TUI HUD, multi-width stereo VU meters,
+//! built-in yazi-style Sample Crate browser & conformer, and Braille OLED Studio.
 
 pub mod app;
 pub mod crate_view;
+pub mod file_browser;
 pub mod screen_view;
+pub mod stream_view;
+pub mod terminal;
 pub mod theme;
 pub mod widgets;
+pub mod worker;
 
-pub use app::Sp404StreamerApp;
-pub use theme::RolandTheme;
+pub use app::Sp404TuiApp;

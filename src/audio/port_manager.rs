@@ -217,12 +217,6 @@ impl PortManager {
         }
     }
 
-    /// Re-links our playback stream's output ports to the default audio sink so the user
-    /// can hear the SP-404 through their PC speakers/headphones.
-    pub fn relink_local_monitor(stream_node_name: &str) {
-        Self::route_playback_to_sink(stream_node_name, None);
-    }
-
     /// Pure parser: Discovers Left and Right capture output ports for an SP-404 node.
     pub fn extract_sp404_ports(stdout: &str, sp404_node_name: &str) -> Option<StereoPorts> {
         let prefix = format!("{sp404_node_name}:");
@@ -328,16 +322,6 @@ impl PortManager {
             max_attempts
         );
         false
-    }
-
-    /// Legacy convenience wrapper
-    pub fn link_sp404_capture(sp404_node_name: &str, capture_stream_name: &str) {
-        Self::link_sp404_capture_with_retry(
-            sp404_node_name,
-            capture_stream_name,
-            5,
-            std::time::Duration::from_millis(40),
-        );
     }
 
     /// Unlinks any non-SP404 sources connected to capture stream (e.g. Blue Yeti, webcam).

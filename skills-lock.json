@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "tui-design": {
+      "commit": "8fe9ceb124c3aeaf5050b9ddcc5cd14f8795151b",
+      "computedHash": "7702f49b41e45560319cdb17d803e0127e6113333434b00f3238633e0ffa63a9",
+      "skillPath": "skills/tui-design/SKILL.md",
+      "source": "hyperb1iss/hyperskills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

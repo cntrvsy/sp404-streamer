@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=SP-404MKII Streamer
 Comment=Stream Roland SP-404MKII audio live in stereo on Linux
-Exec=sp404-streamer
+Exec=sp404-streamer --window
 Icon=sp404-streamer
 Terminal=false
 Type=Application

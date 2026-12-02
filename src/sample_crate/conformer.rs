@@ -378,11 +378,7 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio, ConformerError> {
 }
 
 /// Analyzes an audio file and creates a `StagedSample` with waveform and peak metadata.
-pub fn stage_audio_file(
-    id: u64,
-    path: &Path,
-    max_name_len: usize,
-) -> Result<StagedSample, ConformerError> {
+pub fn stage_audio_file(path: &Path, max_name_len: usize) -> Result<StagedSample, ConformerError> {
     let audio = decode_audio_file(path)?;
     let clean_name = sanitize_filename(path, max_name_len);
     let duration_secs = audio.duration_secs();
@@ -391,7 +387,6 @@ pub fn stage_audio_file(
     let is_mono = audio.channels == 1;
 
     Ok(StagedSample {
-        id,
         source_path: path.to_path_buf(),
         clean_name,
         sample_rate: audio.sample_rate,
@@ -690,7 +685,7 @@ mod tests {
         }
 
         // 2. Stage the audio file
-        let staged = stage_audio_file(1, &input_path, 16).expect("Staging should succeed");
+        let staged = stage_audio_file(&input_path, 16).expect("Staging should succeed");
         assert_eq!(staged.clean_name, "Dirty_Vinyl_Kick");
         assert_eq!(staged.channels, 1);
         assert!(staged.is_mono);
