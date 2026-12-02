@@ -147,7 +147,7 @@ Configure the SP-404MKII for class-compliant USB audio on Linux:
 
 ### 2. Streaming to Discord or Vesktop (Privacy-Safe Floating Window)
 1. Connect the SP-404MKII to your PC via USB-C.
-2. Launch `sp404-streamer --window` (or open **SP-404MKII Streamer** from your app launcher / `.desktop` entry, or double-click the AppImage).
+2. Launch `sp404-streamer --window` (or open **SP-404MKII Streamer** from your app launcher / `.desktop` entry).
    - This spawns a dedicated `112×30` floating terminal (`ghostty`, `kitty`, `foot`, `alacritty`, `wezterm`, `$TERMINAL`, etc.) tagged `sp404-streamer` and starts PipeWire with `--bind-parent-pid` bound to that terminal window.
 3. In Discord or Vesktop, join a voice channel and click **Share Screen**.
 4. Select only the dedicated **SP-404MKII Streamer** window and ensure **"Also share audio"** is checked—keeping your main terminal tabs private.
@@ -174,11 +174,11 @@ OPTIONS:
 ## Installation & Building
 
 ### Pre-built Binaries
-Download the latest Linux release archive (`sp404-streamer-x86_64-linux.tar.gz`, containing the binary, `.desktop` file, AppStream metainfo, and icons) or `sp404-streamer-x86_64.AppImage` (plus `sp404-streamer-checksums.txt`) from [Releases](https://github.com/cntrvsy/sp404-streamer/releases):
+Download either the standalone Linux binary (`sp404-streamer-linux-x86_64`) or the full archive (`sp404-streamer-x86_64-linux.tar.gz`, containing the binary, `.desktop` launcher, AppStream metainfo, and icons) along with `sp404-streamer-checksums.txt` from [Releases](https://github.com/cntrvsy/sp404-streamer/releases):
 
 ```bash
-chmod +x sp404-streamer-x86_64.AppImage
-./sp404-streamer-x86_64.AppImage
+chmod +x sp404-streamer-linux-x86_64
+./sp404-streamer-linux-x86_64
 ```
 
 ### Building from Source
