@@ -1,8 +1,7 @@
-//! OLED Screen Studio TUI state & pure renderer (`128 × 64` 1-bit Animator).
+//! Native TUI OLED Studio view (`128 × 64` 1-bit Startup & Screensaver Animator).
 //!
-//! Renders animated GIFs, images, or built-in procedural presets on an exact
-//! `64 × 16` Unicode Braille `128 × 64` simulator, provides real-time 1-bit dithering,
-//! and delegates file dialogs, clipboard paste, and SD BMP writes to `UiWorker`.
+//! Combines an aspect-preserving Braille OLED display with one unified `j/k` + `h/l`
+//! parameter list across Wide, Short-Wide, and Narrow terminal geometries.
 
 use std::time::{Duration, Instant};
 
@@ -10,7 +9,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{List, ListItem, ListState};
 use strum::IntoEnumIterator;
 
 use crate::oled_studio::{
@@ -19,9 +18,80 @@ use crate::oled_studio::{
 };
 use crate::sample_crate::model::SdCardInfo;
 use crate::ui::app::HitAreas;
-use crate::ui::theme::{Theme, sanitize_display};
+use crate::ui::theme::{Theme, truncate_display};
 use crate::ui::widgets::OledDisplayWidget;
 use crate::ui::worker::UiEffect;
+
+/// Unified interactive parameter rows for OLED Studio (`j/k` move, `h/l` adjust, `Enter` run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OledParam {
+    #[default]
+    Source,
+    Playback,
+    Fps,
+    Tint,
+    DitherMode,
+    Threshold,
+    Contrast,
+    Invert,
+    ProjectSlot,
+    ExportPack,
+    SyncToSd,
+    ExportFolder,
+}
+
+impl OledParam {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Source => Self::Playback,
+            Self::Playback => Self::Fps,
+            Self::Fps => Self::Tint,
+            Self::Tint => Self::DitherMode,
+            Self::DitherMode => Self::Threshold,
+            Self::Threshold => Self::Contrast,
+            Self::Contrast => Self::Invert,
+            Self::Invert => Self::ProjectSlot,
+            Self::ProjectSlot => Self::ExportPack,
+            Self::ExportPack => Self::SyncToSd,
+            Self::SyncToSd => Self::ExportFolder,
+            Self::ExportFolder => Self::Source,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Source => Self::ExportFolder,
+            Self::Playback => Self::Source,
+            Self::Fps => Self::Playback,
+            Self::Tint => Self::Fps,
+            Self::DitherMode => Self::Tint,
+            Self::Threshold => Self::DitherMode,
+            Self::Contrast => Self::Threshold,
+            Self::Invert => Self::Contrast,
+            Self::ProjectSlot => Self::Invert,
+            Self::ExportPack => Self::ProjectSlot,
+            Self::SyncToSd => Self::ExportPack,
+            Self::ExportFolder => Self::SyncToSd,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Source => 0,
+            Self::Playback => 1,
+            Self::Fps => 2,
+            Self::Tint => 3,
+            Self::DitherMode => 4,
+            Self::Threshold => 5,
+            Self::Contrast => 6,
+            Self::Invert => 7,
+            Self::ProjectSlot => 8,
+            Self::ExportPack => 9,
+            Self::SyncToSd => 10,
+            Self::ExportFolder => 11,
+        }
+    }
+}
 
 pub struct ScreenStudioState {
     pub source_label: String,
@@ -37,6 +107,7 @@ pub struct ScreenStudioState {
     pub last_frame_step: Instant,
     pub amber_preview: bool,
     pub status_message: Option<(String, bool)>,
+    pub selected_param: OledParam,
 }
 
 impl Default for ScreenStudioState {
@@ -63,6 +134,7 @@ impl Default for ScreenStudioState {
             last_frame_step: Instant::now(),
             amber_preview: false,
             status_message: None,
+            selected_param: OledParam::Source,
         }
     }
 }
@@ -87,14 +159,18 @@ impl ScreenStudioState {
         self.redither_all();
     }
 
-    pub fn cycle_preset(&mut self) {
+    pub fn cycle_preset(&mut self, forward: bool) {
         let presets: Vec<DemoPreset> = DemoPreset::iter().collect();
         let idx = presets
             .iter()
             .position(|&p| p == self.active_preset)
             .unwrap_or(0);
-        let next = presets[(idx + 1) % presets.len()];
-        self.load_preset(next);
+        let next = if forward {
+            (idx + 1) % presets.len()
+        } else {
+            idx.checked_sub(1).unwrap_or(presets.len() - 1)
+        };
+        self.load_preset(presets[next]);
     }
 
     pub fn apply_loaded_source(&mut self, source_label: String, gray_frames: Vec<GrayFrame>) {
@@ -163,13 +239,18 @@ impl ScreenStudioState {
             .unwrap_or(4);
     }
 
-    pub fn cycle_dither_mode(&mut self) {
+    pub fn cycle_dither_mode(&mut self, forward: bool) {
         let modes: Vec<DitherMode> = DitherMode::iter().collect();
         let idx = modes
             .iter()
             .position(|&m| m == self.adjustments.dither_mode)
             .unwrap_or(0);
-        self.adjustments.dither_mode = modes[(idx + 1) % modes.len()];
+        let next = if forward {
+            (idx + 1) % modes.len()
+        } else {
+            idx.checked_sub(1).unwrap_or(modes.len() - 1)
+        };
+        self.adjustments.dither_mode = modes[next];
         self.redither_all();
     }
 
@@ -190,13 +271,18 @@ impl ScreenStudioState {
         }
     }
 
-    pub fn cycle_export_target(&mut self) {
+    pub fn cycle_export_target(&mut self, forward: bool) {
         let targets: Vec<OledExportTarget> = OledExportTarget::iter().collect();
         let idx = targets
             .iter()
             .position(|&t| t == self.export_target)
             .unwrap_or(0);
-        self.export_target = targets[(idx + 1) % targets.len()];
+        let next = if forward {
+            (idx + 1) % targets.len()
+        } else {
+            idx.checked_sub(1).unwrap_or(targets.len() - 1)
+        };
+        self.export_target = targets[next];
     }
 
     pub fn step_project_slot(&mut self, delta: isize) {
@@ -226,13 +312,6 @@ impl ScreenStudioState {
             project_name: self.target_project_name.clone(),
         })
     }
-
-    pub fn build_folder_export_effect(&self) -> UiEffect {
-        UiEffect::ExportOledToFolder {
-            frames: self.mono_frames.clone(),
-            target: self.export_target,
-        }
-    }
 }
 
 fn render_slider_bar(value_norm: f32, width: usize) -> String {
@@ -254,7 +333,7 @@ fn render_slider_bar(value_norm: f32, width: usize) -> String {
     s
 }
 
-/// Pure render function for OLED Studio with Wide / Medium / Narrow responsive breakpoints.
+/// Pure responsive render function for OLED Studio across Wide, Short-Wide, and Narrow viewports.
 pub fn render_screen_view(
     frame: &mut Frame,
     area: Rect,
@@ -268,48 +347,25 @@ pub fn render_screen_view(
         return;
     }
 
-    if area.width >= 108 {
-        // Wide: Side-by-side (68 cols exact 64x16 Braille OLED + controls)
-        let cols = Layout::horizontal([Constraint::Length(68), Constraint::Fill(1)]).split(area);
-        let left_rows =
-            Layout::vertical([Constraint::Length(18), Constraint::Fill(1)]).split(cols[0]);
-        let right_rows =
-            Layout::vertical([Constraint::Length(10), Constraint::Fill(1)]).split(cols[1]);
-
-        render_oled_bezel(frame, left_rows[0], state, theme, hit_areas);
-        render_transport_card(frame, left_rows[1], state, theme);
-        render_dither_card(frame, right_rows[0], state, theme);
-        render_sync_card(frame, right_rows[1], state, detected_sd, theme);
-    } else if area.width >= 72 {
-        // Medium: Stacked OLED + Transport over 2-column Dither/Sync
-        let top_h = 22.min(area.height.saturating_sub(11).max(10));
-        let v_split =
-            Layout::vertical([Constraint::Length(top_h), Constraint::Fill(1)]).split(area);
-        let top_rows =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(4)]).split(v_split[0]);
-        let bottom_cols =
-            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(v_split[1]);
-
-        render_oled_bezel(frame, top_rows[0], state, theme, hit_areas);
-        render_transport_card(frame, top_rows[1], state, theme);
-        render_dither_card(frame, bottom_cols[0], state, theme);
-        render_sync_card(frame, bottom_cols[1], state, detected_sd, theme);
+    if area.width >= 96 && area.height >= 20 {
+        // Wide: exact 64×16 Braille OLED box (66 cols = 64 + 2 borders) + Controls list
+        let cols = Layout::horizontal([Constraint::Length(66), Constraint::Fill(1)]).split(area);
+        render_oled_bezel(frame, cols[0], state, theme, hit_areas);
+        render_controls_list(frame, cols[1], state, detected_sd, theme);
+    } else if area.width >= 74 && area.height < 20 {
+        // Short-Wide strip: 52% aspect-scaled OLED | 48% Controls list
+        let cols = Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(area);
+        render_oled_bezel(frame, cols[0], state, theme, hit_areas);
+        render_controls_list(frame, cols[1], state, detected_sd, theme);
     } else {
-        // Narrow: Vertical stack keeping OLED + essential controls usable
-        let oled_h = 10.min(area.height.saturating_sub(12).max(5));
-        let v_split = Layout::vertical([
-            Constraint::Length(oled_h),
-            Constraint::Length(4),
-            Constraint::Length(6),
-            Constraint::Fill(1),
-        ])
-        .split(area);
-
+        // Narrow / Tall: aspect-scaled OLED stacked over scrollable Controls list
+        let target_rows = ((area.width.saturating_sub(2) / 4).clamp(4, 16) + 2)
+            .min(area.height.saturating_sub(6).max(4));
+        let v_split =
+            Layout::vertical([Constraint::Length(target_rows), Constraint::Fill(1)]).split(area);
         render_oled_bezel(frame, v_split[0], state, theme, hit_areas);
-        render_transport_card(frame, v_split[1], state, theme);
-        render_dither_card(frame, v_split[2], state, theme);
-        render_sync_card(frame, v_split[3], state, detected_sd, theme);
+        render_controls_list(frame, v_split[1], state, detected_sd, theme);
     }
 }
 
@@ -328,284 +384,199 @@ fn render_oled_bezel(
                 state.amber_preview,
                 state.current_frame,
                 state.mono_frames.len(),
-                state.is_playing,
-                false,
                 theme,
-            ),
+            )
+            .playback(state.fps, state.is_playing),
             area,
         );
     }
 }
 
-fn render_transport_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState, theme: &Theme) {
-    let block = theme.rack_block("TRANSPORT & INGEST", false);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let total = state.mono_frames.len().max(1);
-    let progress = if total > 1 {
-        state.current_frame as f32 / (total - 1) as f32
-    } else {
-        0.0
-    };
-    let bar_w = (inner.width as usize).saturating_sub(34).clamp(6, 24);
-    let scrub_bar = render_slider_bar(progress, bar_w);
-
-    let rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-    ])
-    .split(inner);
-
-    let (tint_label, tint_col) = if state.amber_preview {
-        ("Amber", theme.accent_alt)
-    } else {
-        ("White", theme.fg)
-    };
-
-    if rows[0].height > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                theme.key_span("Space"),
-                theme.label_span(if state.is_playing {
-                    " Pause  "
-                } else {
-                    " Play   "
-                }),
-                theme.key_span("←/→"),
-                theme.label_span(" Step  "),
-                Span::styled(scrub_bar, Style::default().fg(theme.accent)),
-                Span::raw(" "),
-                theme.key_span("[/]"),
-                Span::styled(
-                    format!(" {} FPS  ", state.fps),
-                    Style::default().fg(theme.fg),
-                ),
-                theme.key_span("t"),
-                Span::styled(format!(" {tint_label}"), Style::default().fg(tint_col)),
-            ])),
-            rows[0],
-        );
-    }
-
-    if rows[1].height > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("SOURCE: ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    sanitize_display(&state.source_label),
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("   "),
-                theme.key_span("o"),
-                theme.label_span(" Load  "),
-                theme.key_span("p"),
-                theme.label_span(" Paste  "),
-                theme.key_span("d"),
-                theme.label_span(" Preset"),
-            ])),
-            rows[1],
-        );
-    }
-
-    if rows[2].height > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![Span::styled(
-                "Tip: Drop any .gif/.png/.jpg onto terminal or click OLED bezel to Play/Pause",
-                Style::default().fg(theme.fg_muted),
-            )])),
-            rows[2],
-        );
-    }
-}
-
-fn render_dither_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState, theme: &Theme) {
-    let block = theme.rack_block("1. DITHER ENGINE", false);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-    ])
-    .split(inner);
-
-    if rows[0].height > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("MODE:   ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    state.adjustments.dither_mode.to_string(),
-                    Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                theme.key_span("m"),
-            ])),
-            rows[0],
-        );
-    }
-
-    if rows[1].height > 0 {
-        let norm = (f32::from(state.adjustments.threshold) - 8.0) / 240.0;
-        let bar_w = (inner.width as usize).saturating_sub(24).clamp(6, 20);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("THRESH: ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    render_slider_bar(norm, bar_w),
-                    Style::default().fg(theme.accent),
-                ),
-                Span::styled(
-                    format!(" {:>3} ", state.adjustments.threshold),
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                ),
-                theme.key_span("-/+"),
-            ])),
-            rows[1],
-        );
-    }
-
-    if rows[2].height > 0 {
-        let norm = (state.adjustments.contrast + 0.70) / 1.60;
-        let bar_w = (inner.width as usize).saturating_sub(25).clamp(6, 20);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("CONTR:  ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    render_slider_bar(norm, bar_w),
-                    Style::default().fg(theme.accent_alt),
-                ),
-                Span::styled(
-                    format!(" {:+.2} ", state.adjustments.contrast),
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                ),
-                theme.key_span(",/."),
-            ])),
-            rows[2],
-        );
-    }
-
-    if rows[3].height > 0 {
-        let (inv_txt, inv_col) = if state.adjustments.invert {
-            ("[ON] ", theme.accent)
-        } else {
-            ("[OFF]", theme.fg_muted)
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("INVERT: ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    inv_txt,
-                    Style::default().fg(inv_col).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                theme.key_span("i"),
-                theme.label_span(" Invert  "),
-                theme.key_span("0"),
-                theme.label_span(" Reset"),
-            ])),
-            rows[3],
-        );
-    }
-}
-
-fn render_sync_card(
+fn render_controls_list(
     frame: &mut Frame,
     area: Rect,
     state: &ScreenStudioState,
     detected_sd: Option<&SdCardInfo>,
     theme: &Theme,
 ) {
-    let block = theme.rack_block("2. SD PROJECT SYNC", true);
+    let block = theme.pane_block("CONTROLS", true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-    ])
-    .split(inner);
-
-    let (sd_badge, sd_badge_col) = if let Some(sd) = detected_sd {
-        if sd.is_read_only {
-            ("[LOCKED]", theme.err)
-        } else if sd.exported_projects.contains(&state.target_project_name) {
-            ("[ON SD]", theme.ok)
-        } else {
-            ("[NEW]", theme.warn)
-        }
-    } else {
-        ("[NO SD]", theme.fg_muted)
-    };
-
-    if rows[0].height > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("SLOT:   ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    sanitize_display(&state.target_project_name),
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(sd_badge, Style::default().fg(sd_badge_col)),
-                Span::raw(" "),
-                theme.key_span("s/S"),
-            ])),
-            rows[0],
-        );
+    if inner.width < 12 || inner.height == 0 {
+        return;
     }
 
-    if rows[1].height > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("PACK:   ", Style::default().fg(theme.fg_muted)),
-                Span::styled(
-                    state.export_target.to_string(),
-                    Style::default().fg(theme.info),
-                ),
-                Span::raw(" "),
-                theme.key_span("k"),
-            ])),
-            rows[1],
-        );
-    }
+    let val_w = inner.width.saturating_sub(15).max(8) as usize;
+    let bar_w = val_w.saturating_sub(8).clamp(5, 14);
+
+    let thresh_norm = (f32::from(state.adjustments.threshold) - 8.0) / 240.0;
+    let contr_norm = (state.adjustments.contrast + 0.70) / 1.60;
 
     let sd_ready = detected_sd.is_some_and(|sd| !sd.is_read_only);
-    if rows[2].height > 0 {
-        let sync_style = if sd_ready {
-            theme.active_pill_style()
-        } else {
-            Style::default().fg(theme.fg_muted).bg(theme.well)
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(" [w / Enter] SYNC TO SD PROJECT ", sync_style),
-                Span::raw("  "),
-                theme.key_span("f"),
-                theme.label_span(" Folder  "),
-                theme.key_span("g"),
-                theme.label_span(" Steps"),
-            ])),
-            rows[2],
-        );
-    }
+    let slot_badge = match detected_sd {
+        Some(sd) if sd.is_read_only => "read-only",
+        Some(sd) if sd.exported_projects.contains(&state.target_project_name) => "on SD",
+        Some(_) => "new",
+        None => "no SD",
+    };
 
-    if rows[3].height > 0
-        && let Some((ref msg, is_err)) = state.status_message
-    {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                sanitize_display(msg),
-                Style::default().fg(if is_err { theme.err } else { theme.ok }),
-            ))),
-            rows[3],
-        );
-    }
+    let dither_name = match state.adjustments.dither_mode {
+        DitherMode::FloydSteinberg => "Floyd-Steinberg",
+        DitherMode::Bayer4x4 => "Bayer 4×4",
+        DitherMode::Threshold => "Threshold",
+    };
+    let pack_name = match state.export_target {
+        OledExportTarget::Both => "All 18 BMPs",
+        OledExportTarget::ScreensaverOnly => "16 Screensaver",
+        OledExportTarget::StartupOnly => "2 Startup",
+    };
+
+    let row = |param: OledParam, label: &str, value: String, color| -> ListItem<'static> {
+        let sel = state.selected_param == param;
+        let prefix = if sel { "▸ " } else { "  " };
+        ListItem::new(Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{label:<11}"),
+                Style::default().fg(if sel { theme.fg } else { theme.fg_secondary }),
+            ),
+            Span::styled(truncate_display(&value, val_w), Style::default().fg(color)),
+        ]))
+    };
+
+    let items = vec![
+        row(
+            OledParam::Source,
+            "Source",
+            state.source_label.clone(),
+            theme.fg,
+        ),
+        row(
+            OledParam::Playback,
+            "Playback",
+            if state.is_playing {
+                format!(
+                    "▶ Playing ({}/{})",
+                    state.current_frame + 1,
+                    state.mono_frames.len()
+                )
+            } else {
+                format!(
+                    "⏸ Paused ({}/{})",
+                    state.current_frame + 1,
+                    state.mono_frames.len()
+                )
+            },
+            if state.is_playing {
+                theme.ok
+            } else {
+                theme.warn
+            },
+        ),
+        row(
+            OledParam::Fps,
+            "Speed",
+            format!("{} fps", state.fps),
+            theme.fg,
+        ),
+        row(
+            OledParam::Tint,
+            "Tint",
+            if state.amber_preview {
+                "Amber"
+            } else {
+                "White"
+            }
+            .to_string(),
+            if state.amber_preview {
+                theme.accent_alt
+            } else {
+                theme.fg
+            },
+        ),
+        row(
+            OledParam::DitherMode,
+            "Dither",
+            dither_name.to_string(),
+            theme.info,
+        ),
+        row(
+            OledParam::Threshold,
+            "Threshold",
+            format!(
+                "{} {}",
+                render_slider_bar(thresh_norm, bar_w),
+                state.adjustments.threshold
+            ),
+            theme.accent,
+        ),
+        row(
+            OledParam::Contrast,
+            "Contrast",
+            format!(
+                "{} {:+.2}",
+                render_slider_bar(contr_norm, bar_w),
+                state.adjustments.contrast
+            ),
+            theme.accent_alt,
+        ),
+        row(
+            OledParam::Invert,
+            "Invert",
+            if state.adjustments.invert {
+                "On"
+            } else {
+                "Off"
+            }
+            .to_string(),
+            if state.adjustments.invert {
+                theme.accent
+            } else {
+                theme.fg_muted
+            },
+        ),
+        row(
+            OledParam::ProjectSlot,
+            "Project",
+            format!("{} ({slot_badge})", state.target_project_name),
+            if sd_ready { theme.ok } else { theme.fg_muted },
+        ),
+        row(
+            OledParam::ExportPack,
+            "Pack",
+            pack_name.to_string(),
+            theme.info,
+        ),
+        row(
+            OledParam::SyncToSd,
+            "Sync SD",
+            if sd_ready {
+                "Enter to write BMPs".to_string()
+            } else {
+                "Mount or browse SD (B)".to_string()
+            },
+            if sd_ready {
+                theme.accent
+            } else {
+                theme.fg_muted
+            },
+        ),
+        row(
+            OledParam::ExportFolder,
+            "Export Dir",
+            "Enter to choose folder".to_string(),
+            theme.fg_secondary,
+        ),
+    ];
+
+    let mut list_state = ListState::default();
+    list_state.select(Some(state.selected_param.index()));
+    let list = List::new(items).highlight_style(theme.selected_row_style(true));
+    frame.render_stateful_widget(list, inner, &mut list_state);
 }

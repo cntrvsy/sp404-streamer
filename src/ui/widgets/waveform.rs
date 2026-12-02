@@ -49,7 +49,7 @@ impl Widget for WaveformWidget<'_> {
         };
 
         Canvas::default()
-            .background_color(self.theme.well)
+            .background_color(self.theme.bg)
             .marker(Marker::Braille)
             .x_bounds([0.0, 1.0])
             .y_bounds([-1.0, 1.0])
@@ -59,7 +59,7 @@ impl Widget for WaveformWidget<'_> {
                     y1: 0.0,
                     x2: 1.0,
                     y2: 0.0,
-                    color: self.theme.border_subtle,
+                    color: self.theme.border,
                 });
 
                 if !self.overview.is_empty() {

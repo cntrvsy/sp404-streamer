@@ -1,7 +1,7 @@
-//! Sample Crate TUI state, transitions, and pure renderer.
+//! Native TUI Sample Crate view (`yazi`-style Browser + Staged Crate + Modal Export).
 //!
-//! Uses stable `selected_path: Option<PathBuf>` identity across filtering, reordering,
-//! and deletion, and keeps all decoding, slicing, file dialogs, and SD I/O off the UI thread.
+//! Keeps panels pure data with zero fake toolbars, adapts across wide/tall-narrow/compact
+//! viewports, and delegates decoding, slicing, and SD writes asynchronously to `UiWorker`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,13 +13,16 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Gauge, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{
+    Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table, TableState,
+};
 
 use crate::audio::PreviewPlayer;
 use crate::sample_crate::conformer::{DecodedAudio, decode_audio_file, export_conformed_wav};
 use crate::sample_crate::model::{ConformOptions, SdCardInfo, StagedSample, UnmountedCard};
 use crate::ui::app::HitAreas;
-use crate::ui::theme::{Theme, sanitize_display};
+use crate::ui::file_browser::{BrowserFilter, FileBrowserState, render_file_browser};
+use crate::ui::theme::{Theme, sanitize_display, truncate_display};
 use crate::ui::widgets::WaveformWidget;
 use crate::ui::worker::UiEffect;
 
@@ -42,7 +45,75 @@ impl ExportProgress {
     }
 }
 
-/// Text-input focus states inside the Sample Crate tab.
+/// Active focus pane inside the Sample Crate tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CratePane {
+    #[default]
+    Browser,
+    Staged,
+}
+
+impl CratePane {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Browser => Self::Staged,
+            Self::Staged => Self::Browser,
+        }
+    }
+}
+
+/// Navigable fields inside the Conform & Export modal (`w`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportField {
+    #[default]
+    KitName,
+    Normalize,
+    TrimSilence,
+    MicroFades,
+    TpdfDither,
+    PadPrefix,
+    StartExport,
+}
+
+impl ExportField {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::KitName => Self::Normalize,
+            Self::Normalize => Self::TrimSilence,
+            Self::TrimSilence => Self::MicroFades,
+            Self::MicroFades => Self::TpdfDither,
+            Self::TpdfDither => Self::PadPrefix,
+            Self::PadPrefix => Self::StartExport,
+            Self::StartExport => Self::KitName,
+        }
+    }
+
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::KitName => Self::StartExport,
+            Self::Normalize => Self::KitName,
+            Self::TrimSilence => Self::Normalize,
+            Self::MicroFades => Self::TrimSilence,
+            Self::TpdfDither => Self::MicroFades,
+            Self::PadPrefix => Self::TpdfDither,
+            Self::StartExport => Self::PadPrefix,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::KitName => 0,
+            Self::Normalize => 1,
+            Self::TrimSilence => 2,
+            Self::MicroFades => 3,
+            Self::TpdfDither => 4,
+            Self::PadPrefix => 5,
+            Self::StartExport => 6,
+        }
+    }
+}
+
+/// Text-input focus states inside the Sample Crate tab or Export modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CrateInputMode {
     #[default]
@@ -53,10 +124,13 @@ pub enum CrateInputMode {
 
 /// Pure state container for the Sample Crate tab.
 pub struct CrateState {
+    pub active_pane: CratePane,
+    pub browser: FileBrowserState,
     pub staged_samples: Vec<StagedSample>,
     pub decoded_cache: Arc<RwLock<HashMap<PathBuf, DecodedAudio>>>,
     pub selected_path: Option<PathBuf>,
     pub input_mode: CrateInputMode,
+    pub export_focus: ExportField,
     pub target_folder_name: String,
     pub options: ConformOptions,
     pub detected_sd: Option<SdCardInfo>,
@@ -82,11 +156,20 @@ pub struct CrateState {
 
 impl Default for CrateState {
     fn default() -> Self {
+        Self::with_start_dir(FileBrowserState::default_start_dir())
+    }
+}
+
+impl CrateState {
+    pub fn with_start_dir(start_dir: PathBuf) -> Self {
         Self {
+            active_pane: CratePane::Browser,
+            browser: FileBrowserState::new(start_dir, BrowserFilter::Audio),
             staged_samples: Vec::new(),
             decoded_cache: Arc::new(RwLock::new(HashMap::new())),
             selected_path: None,
             input_mode: CrateInputMode::Normal,
+            export_focus: ExportField::KitName,
             target_folder_name: "Kit_01".to_string(),
             options: ConformOptions::default(),
             detected_sd: None,
@@ -107,9 +190,7 @@ impl Default for CrateState {
             search_filter: String::new(),
         }
     }
-}
 
-impl CrateState {
     pub fn filtered_indices(&self) -> Vec<usize> {
         let filter = self.search_filter.trim().to_lowercase();
         self.staged_samples
@@ -453,8 +534,100 @@ impl CrateState {
     }
 }
 
-/// Pure render function for Sample Crate — never mutates domain state or performs I/O.
+/// Pure multi-breakpoint render function for Sample Crate (`Browser` + `Staged` + `Waveform`).
 pub fn render_crate_view(
+    frame: &mut Frame,
+    area: Rect,
+    state: &CrateState,
+    (browser_list_state, table_state): (&mut ListState, &mut TableState),
+    preview_player: &PreviewPlayer,
+    theme: &Theme,
+    hit_areas: &mut HitAreas,
+) {
+    hit_areas.browser_list = None;
+    hit_areas.sample_table = None;
+    hit_areas.waveform = None;
+
+    if area.width < 12 || area.height < 6 {
+        return;
+    }
+
+    let browser_focused = state.active_pane == CratePane::Browser;
+
+    if area.width >= 84 {
+        // Wide: yazi-style 42% Files | 58% Staged Crate + Waveform
+        let cols = Layout::horizontal([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(area);
+        hit_areas.browser_list = render_file_browser(
+            frame,
+            cols[0],
+            &state.browser,
+            browser_list_state,
+            browser_focused,
+            "FILES",
+            theme,
+        );
+        render_staged_column(
+            frame,
+            cols[1],
+            state,
+            table_state,
+            preview_player,
+            theme,
+            hit_areas,
+        );
+    } else if area.height >= 24 {
+        // Tall-Narrow: stacked 45% Files | 55% Staged Crate
+        let rows =
+            Layout::vertical([Constraint::Percentage(45), Constraint::Percentage(55)]).split(area);
+        hit_areas.browser_list = render_file_browser(
+            frame,
+            rows[0],
+            &state.browser,
+            browser_list_state,
+            browser_focused,
+            "FILES",
+            theme,
+        );
+        render_staged_column(
+            frame,
+            rows[1],
+            state,
+            table_state,
+            preview_player,
+            theme,
+            hit_areas,
+        );
+    } else {
+        // Compact: full viewport dedicated to whichever pane is focused (`Tab` switches)
+        match state.active_pane {
+            CratePane::Browser => {
+                hit_areas.browser_list = render_file_browser(
+                    frame,
+                    area,
+                    &state.browser,
+                    browser_list_state,
+                    true,
+                    "FILES (Tab: Crate)",
+                    theme,
+                );
+            }
+            CratePane::Staged => {
+                render_staged_column(
+                    frame,
+                    area,
+                    state,
+                    table_state,
+                    preview_player,
+                    theme,
+                    hit_areas,
+                );
+            }
+        }
+    }
+}
+
+fn render_staged_column(
     frame: &mut Frame,
     area: Rect,
     state: &CrateState,
@@ -463,35 +636,26 @@ pub fn render_crate_view(
     theme: &Theme,
     hit_areas: &mut HitAreas,
 ) {
-    hit_areas.sample_table = None;
-    hit_areas.waveform = None;
-
-    if area.width < 12 || area.height < 6 {
-        return;
-    }
-
-    let export_progress = state.export_status.lock().clone();
     let selected_sample = state.selected_sample();
+    let export_progress = state.export_status.lock().clone();
+    let gauge_h: u16 = u16::from(export_progress.is_exporting());
 
-    let waveform_h: u16 = if selected_sample.is_none() || area.height < 16 {
+    let waveform_h: u16 = if selected_sample.is_none() || area.height < 14 {
         0
-    } else if area.height < 22 {
-        5
-    } else if state.auto_chop_enabled {
-        9
-    } else {
+    } else if state.auto_chop_enabled && area.height >= 17 {
         7
+    } else {
+        6
     };
 
-    let export_h = 8.min(area.height.saturating_sub(4).max(4));
     let chunks = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(waveform_h),
-        Constraint::Length(export_h),
+        Constraint::Length(gauge_h),
     ])
     .split(area);
 
-    render_staging_deck(
+    render_staged_table(
         frame,
         chunks[0],
         state,
@@ -504,7 +668,7 @@ pub fn render_crate_view(
     if let Some(sample) = selected_sample
         && waveform_h > 0
     {
-        render_waveform_deck(
+        render_waveform_pane(
             frame,
             chunks[1],
             state,
@@ -515,10 +679,26 @@ pub fn render_crate_view(
         );
     }
 
-    render_export_deck(frame, chunks[2], state, &export_progress, theme);
+    if let ExportProgress::Exporting {
+        current,
+        total,
+        current_name,
+    } = export_progress
+        && gauge_h > 0
+    {
+        let ratio = (current as f64 / total.max(1) as f64).clamp(0.0, 1.0);
+        let clean_item = sanitize_display(&current_name);
+        let gauge = Gauge::default()
+            .ratio(ratio)
+            .gauge_style(Style::default().fg(theme.accent).bg(theme.bg))
+            .label(format!(
+                "Conforming {current}/{total}: {clean_item} (Esc cancel)"
+            ));
+        frame.render_widget(gauge, chunks[2]);
+    }
 }
 
-fn render_staging_deck(
+fn render_staged_table(
     frame: &mut Frame,
     area: Rect,
     state: &CrateState,
@@ -527,45 +707,40 @@ fn render_staging_deck(
     theme: &Theme,
     hit_areas: &mut HitAreas,
 ) {
+    let focused = state.active_pane == CratePane::Staged;
     let count = state.staged_samples.len();
+    let kit = truncate_display(&state.target_folder_name, 16);
     let title = if state.ingesting_count > 0 {
-        format!("STAGED SAMPLES ({count}) • STAGING...")
+        format!("CRATE ({count}) · {kit} · staging...")
     } else {
-        format!("STAGED SAMPLES & AUDITION ({count})")
+        format!("CRATE ({count}) · {kit}")
     };
-    let focused = state.input_mode == CrateInputMode::EditingFilter
-        || state.input_mode == CrateInputMode::Normal;
-    let block = theme.rack_block(&title, focused);
+
+    let block = theme.pane_block(
+        &title,
+        focused || state.input_mode == CrateInputMode::EditingFilter,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if state.staged_samples.is_empty() {
         let v_center = Layout::vertical([
             Constraint::Fill(1),
-            Constraint::Length(4),
+            Constraint::Length(3),
             Constraint::Fill(1),
         ])
         .split(inner);
         let empty = vec![
             Line::from(Span::styled(
-                "STAGE SAMPLES FOR SP-404 CONFORM & EXPORT",
-                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                "Crate empty",
+                Style::default()
+                    .fg(theme.fg_secondary)
+                    .add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "Conforms to 48kHz / 16-bit PCM WAV • Preserves Mono Polyphony",
-                Style::default().fg(theme.fg_secondary),
+                "Select files/folders on the left and press Enter or Space",
+                Style::default().fg(theme.fg_muted),
             )),
-            Line::from(""),
-            Line::from(vec![
-                theme.key_span("a"),
-                theme.label_span(" Add Files   "),
-                theme.key_span("A"),
-                theme.label_span(" Add Folder   "),
-                Span::styled(
-                    "or drag & drop audio files onto terminal",
-                    Style::default().fg(theme.fg_muted),
-                ),
-            ]),
         ];
         frame.render_widget(
             Paragraph::new(empty).alignment(Alignment::Center),
@@ -574,52 +749,26 @@ fn render_staging_deck(
         return;
     }
 
-    let show_filter_bar =
+    let show_filter =
         state.input_mode == CrateInputMode::EditingFilter || !state.search_filter.is_empty();
-    let top_bar_h = if show_filter_bar { 2 } else { 1 };
-    let rows = Layout::vertical([Constraint::Length(top_bar_h), Constraint::Fill(1)]).split(inner);
+    let rows = Layout::vertical([
+        Constraint::Length(u16::from(show_filter)),
+        Constraint::Fill(1),
+    ])
+    .split(inner);
 
-    let toolbar_split = if show_filter_bar {
-        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[0])
-    } else {
-        Layout::vertical([Constraint::Length(1)]).split(rows[0])
-    };
-
-    if toolbar_split[0].height > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                theme.key_span("a"),
-                theme.label_span(" +Files  "),
-                theme.key_span("A"),
-                theme.label_span(" +Folder  "),
-                theme.key_span("/"),
-                theme.label_span(" Filter  "),
-                theme.key_span("Ctrl+↑/↓"),
-                theme.label_span(" Reorder  "),
-                theme.key_span("Del"),
-                theme.label_span(" Remove  "),
-                theme.key_span("C"),
-                theme.label_span(" Clear"),
-            ])),
-            toolbar_split[0],
-        );
-    }
-
-    if show_filter_bar && toolbar_split.len() > 1 && toolbar_split[1].height > 0 {
+    if show_filter && rows[0].height > 0 {
         let is_editing = state.input_mode == CrateInputMode::EditingFilter;
         let cursor = if is_editing { "█" } else { "" };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("FILTER: ", Style::default().fg(theme.accent_alt)),
+                Span::styled("/ ", Style::default().fg(theme.accent_alt)),
                 Span::styled(
                     format!("{}{}", sanitize_display(&state.search_filter), cursor),
-                    Style::default().fg(theme.fg).bg(theme.well),
+                    Style::default().fg(theme.fg),
                 ),
-                Span::raw("  "),
-                theme.key_span(if is_editing { "Enter/Esc" } else { "Esc" }),
-                theme.label_span(if is_editing { " Done" } else { " Clear filter" }),
             ])),
-            toolbar_split[1],
+            rows[0],
         );
     }
 
@@ -629,7 +778,9 @@ fn render_staging_deck(
         selected_orig.and_then(|sel| visible_indices.iter().position(|&idx| idx == sel));
     table_state.select(selected_vis_pos);
 
+    let table_w = rows[1].width;
     let is_playing = preview_player.is_playing();
+
     let table_rows = visible_indices.iter().map(|&idx| {
         let sample = &state.staged_samples[idx];
         let is_curr = selected_orig == Some(idx);
@@ -664,46 +815,52 @@ fn render_staging_deck(
         let peak_cell =
             Cell::from(sample.peak_db_formatted()).style(Style::default().fg(theme.fg_muted));
 
-        let row_style = if is_curr {
-            Style::default()
-                .bg(theme.row_highlight)
-                .add_modifier(Modifier::BOLD)
+        if table_w >= 46 {
+            Row::new(vec![pad_cell, name_cell, ch_cell, dur_cell, peak_cell])
+        } else if table_w >= 32 {
+            Row::new(vec![pad_cell, name_cell, ch_cell, dur_cell])
         } else {
-            Style::default().bg(theme.surface)
-        };
-
-        Row::new(vec![pad_cell, name_cell, ch_cell, dur_cell, peak_cell]).style(row_style)
+            Row::new(vec![pad_cell, name_cell])
+        }
     });
 
-    let header = Row::new(vec![
-        Cell::from("#"),
-        Cell::from("  SAMPLE"),
-        Cell::from("CH"),
-        Cell::from("DUR"),
-        Cell::from("PEAK"),
-    ])
-    .style(
-        Style::default()
-            .fg(theme.fg_muted)
-            .add_modifier(Modifier::BOLD),
-    );
+    let (header, widths): (Row<'_>, Vec<Constraint>) = if table_w >= 46 {
+        (
+            Row::new(vec!["#", "  Sample", "CH", "Dur", "Peak"]),
+            vec![
+                Constraint::Length(3),
+                Constraint::Fill(1),
+                Constraint::Length(7),
+                Constraint::Length(6),
+                Constraint::Length(8),
+            ],
+        )
+    } else if table_w >= 32 {
+        (
+            Row::new(vec!["#", "  Sample", "CH", "Dur"]),
+            vec![
+                Constraint::Length(3),
+                Constraint::Fill(1),
+                Constraint::Length(7),
+                Constraint::Length(6),
+            ],
+        )
+    } else {
+        (
+            Row::new(vec!["#", "  Sample"]),
+            vec![Constraint::Length(3), Constraint::Fill(1)],
+        )
+    };
 
-    let table = Table::new(
-        table_rows,
-        [
-            Constraint::Length(3),
-            Constraint::Fill(1),
-            Constraint::Length(7),
-            Constraint::Length(7),
-            Constraint::Length(8),
-        ],
-    )
-    .header(header)
-    .highlight_style(
-        Style::default()
-            .bg(theme.row_highlight)
-            .add_modifier(Modifier::BOLD),
-    );
+    let table = Table::new(table_rows, widths)
+        .header(
+            header.style(
+                Style::default()
+                    .fg(theme.fg_muted)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .highlight_style(theme.selected_row_style(focused));
 
     if rows[1].height > 1 {
         hit_areas.sample_table = Some(Rect {
@@ -717,7 +874,7 @@ fn render_staging_deck(
     frame.render_stateful_widget(table, rows[1], table_state);
 }
 
-fn render_waveform_deck(
+fn render_waveform_pane(
     frame: &mut Frame,
     area: Rect,
     state: &CrateState,
@@ -726,65 +883,23 @@ fn render_waveform_deck(
     theme: &Theme,
     hit_areas: &mut HitAreas,
 ) {
-    let block = theme.rack_block("WAVEFORM & AUTO-CHOP", false);
+    let clean_name = sanitize_display(&sample.clean_name);
+    let title = format!(
+        "{clean_name}.wav · {} · {} · {}Hz/{}ch",
+        sample.peak_db_formatted(),
+        sample.duration_formatted(),
+        sample.sample_rate,
+        sample.channels,
+    );
+    let block = theme.pane_block(&title, false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let rows = if state.auto_chop_enabled && inner.height >= 3 {
-        Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-        ])
-        .split(inner)
+    let rows = if state.auto_chop_enabled && inner.height >= 2 {
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner)
     } else {
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(inner)
+        Layout::vertical([Constraint::Fill(1)]).split(inner)
     };
-
-    let (chop_label, chop_col) = if state.auto_chop_enabled {
-        if state.slices_loading {
-            ("CALC...", theme.warn)
-        } else {
-            ("ON", theme.info)
-        }
-    } else {
-        ("OFF", theme.fg_muted)
-    };
-
-    if rows[0].height > 0 {
-        let clean_name = sanitize_display(&sample.clean_name);
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    format!("{clean_name}.wav"),
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(
-                        "  {} | {} | {}Hz | {}ch",
-                        sample.peak_db_formatted(),
-                        sample.duration_formatted(),
-                        sample.sample_rate,
-                        sample.channels,
-                    ),
-                    Style::default().fg(theme.fg_muted),
-                ),
-                Span::raw("   "),
-                theme.key_span("Space"),
-                theme.label_span(if preview_player.is_playing() {
-                    " Stop  "
-                } else {
-                    " Play  "
-                }),
-                theme.key_span("h"),
-                Span::styled(
-                    format!(" Auto-Chop [{chop_label}]"),
-                    Style::default().fg(chop_col).add_modifier(Modifier::BOLD),
-                ),
-            ])),
-            rows[0],
-        );
-    }
 
     let slice_ratios: &[f32] = if state.auto_chop_enabled
         && state.cached_slice_path.as_ref() == Some(&sample.source_path)
@@ -794,8 +909,8 @@ fn render_waveform_deck(
         &[]
     };
 
-    if rows[1].height > 0 {
-        hit_areas.waveform = Some(rows[1]);
+    if rows[0].height > 0 {
+        hit_areas.waveform = Some(rows[0]);
         frame.render_widget(
             WaveformWidget::new(
                 &sample.waveform_overview,
@@ -804,227 +919,217 @@ fn render_waveform_deck(
                 slice_ratios,
                 theme,
             ),
+            rows[0],
+        );
+    }
+
+    if state.auto_chop_enabled && rows.len() > 1 && rows[1].height > 0 {
+        let mode_str = if state.chop_even_grid {
+            "Even Grid".to_string()
+        } else {
+            format!("Transient ({:.2})", state.chop_sensitivity)
+        };
+        let status_str = if state.slices_loading {
+            "calculating…".to_string()
+        } else {
+            let cnt = if state.cached_slice_path.as_ref() == Some(&sample.source_path) {
+                state.cached_slice_frames.len()
+            } else {
+                state.chop_slice_count
+            };
+            format!("{cnt} slices")
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("Auto-Chop: {status_str}"),
+                    Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" · {mode_str} · "),
+                    Style::default().fg(theme.fg_secondary),
+                ),
+                theme.key_span("[/]"),
+                theme.label_span(" count  "),
+                theme.key_span("g"),
+                theme.label_span(" mode  "),
+                theme.key_span("-/+"),
+                theme.label_span(" sens  "),
+                theme.key_span("X"),
+                theme.label_span(" export slices"),
+            ])),
             rows[1],
         );
     }
-
-    if state.auto_chop_enabled && rows.len() > 2 && rows[2].height > 0 {
-        let mode_label = if state.chop_even_grid {
-            "Even Grid".to_string()
-        } else {
-            format!("Transient (Sens {:.2})", state.chop_sensitivity)
-        };
-        let slice_cnt = if state.cached_slice_path.as_ref() == Some(&sample.source_path) {
-            state.cached_slice_frames.len()
-        } else {
-            state.chop_slice_count
-        };
-        let mut chop_spans = vec![
-            Span::styled(
-                "SLICES: ",
-                Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("[{}] ", state.chop_slice_count),
-                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-            ),
-            theme.key_span("[/]"),
-            theme.label_span(" Count  "),
-            theme.key_span("g"),
-            Span::styled(
-                format!(" {mode_label}  "),
-                Style::default().fg(theme.fg_secondary),
-            ),
-        ];
-        if !state.chop_even_grid {
-            chop_spans.push(theme.key_span("-/+"));
-            chop_spans.push(theme.label_span(" Sens  "));
-        }
-        chop_spans.push(theme.key_span("X"));
-        chop_spans.push(Span::styled(
-            format!(" Export {slice_cnt} Slices"),
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
-        frame.render_widget(Paragraph::new(Line::from(chop_spans)), rows[2]);
-    }
 }
 
-fn render_export_deck(
-    frame: &mut Frame,
-    area: Rect,
-    state: &CrateState,
-    export_progress: &ExportProgress,
-    theme: &Theme,
-) {
-    let clean_kit = sanitize_display(&state.target_folder_name);
-    let target_prefix = state.detected_sd.as_ref().map_or_else(
-        || format!("IMPORT/{clean_kit}/"),
-        |sd| {
-            format!(
-                "{}/{clean_kit}/",
-                sanitize_display(&sd.relative_import_path())
-            )
-        },
-    );
+/// Renders the centered Conform & Export modal opened with `w` on Sample Crate.
+pub fn render_export_modal(frame: &mut Frame, area: Rect, state: &CrateState, theme: &Theme) {
+    let w = 58.min(area.width.saturating_sub(2)).max(24);
+    let h = 13.min(area.height.saturating_sub(2)).max(9);
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
 
-    let is_editing_kit = state.input_mode == CrateInputMode::EditingKitName;
-    let block = theme.rack_block("CONFORM & SD EXPORT (16-BIT / 48kHz WAV)", is_editing_kit);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    frame.render_widget(Clear, popup);
+    let block = theme.modal_block("CONFORM & SD EXPORT (48kHz / 16-BIT)");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
     let rows = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
         Constraint::Fill(1),
+        Constraint::Length(1),
     ])
     .split(inner);
 
-    // Row 0: Target Kit
-    if rows[0].height > 0 {
-        let is_dup = state
-            .detected_sd
-            .as_ref()
-            .is_some_and(|sd| sd.existing_kits.contains(&state.target_folder_name));
-        let cursor = if is_editing_kit { "█" } else { "" };
-        let mut kit_spans = vec![
-            Span::styled("TARGET KIT: ", Style::default().fg(theme.fg_muted)),
-            Span::styled(
-                format!("{target_prefix}{cursor}"),
-                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            theme.key_span(if is_editing_kit { "Enter/Esc" } else { "e" }),
-            theme.label_span(if is_editing_kit { " Done" } else { " Rename" }),
-        ];
-        if is_dup {
-            kit_spans.push(Span::styled(
-                "  [Folder Exists]",
-                Style::default().fg(theme.warn),
-            ));
+    // Top SD destination summary
+    let clean_kit = sanitize_display(&state.target_folder_name);
+    let target_line = match &state.detected_sd {
+        Some(sd) => {
+            let ro = if sd.is_read_only { " [READ-ONLY]" } else { "" };
+            let dup = if sd.existing_kits.contains(&state.target_folder_name) {
+                " [exists]"
+            } else {
+                ""
+            };
+            format!(
+                "SD: {} ({}) -> {}/{clean_kit}/{ro}{dup}",
+                sanitize_display(&sd.label),
+                sd.free_space_formatted(),
+                sanitize_display(&sd.relative_import_path())
+            )
         }
-        frame.render_widget(Paragraph::new(Line::from(kit_spans)), rows[0]);
-    }
-
-    // Row 1: Audio DSP checkboxes
-    let dsp_toggle = |key: &str, label: &str, active: bool| -> Vec<Span<'static>> {
-        let (box_str, col) = if active {
-            ("[x]", theme.ok)
-        } else {
-            ("[ ]", theme.fg_muted)
-        };
-        vec![
-            Span::styled(
-                box_str.to_string(),
-                Style::default().fg(col).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                format!("[{key}]"),
-                Style::default()
-                    .fg(theme.accent_alt)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" {label}  "),
-                Style::default().fg(theme.fg_secondary),
-            ),
-        ]
+        None => format!("No SD mounted -> IMPORT/{clean_kit}/ (press B to choose folder)"),
     };
-
-    if rows[1].height > 0 {
-        let mut row1_spans = vec![Span::styled(
-            "AUDIO DSP:  ",
-            Style::default().fg(theme.fg_muted),
-        )];
-        row1_spans.extend(dsp_toggle(
-            "n",
-            "Norm(-0.5dB)",
-            state.options.normalize_peak,
-        ));
-        row1_spans.extend(dsp_toggle("t", "Trim", state.options.trim_start_silence));
-        row1_spans.extend(dsp_toggle("f", "De-Click", state.options.micro_fades));
-        row1_spans.extend(dsp_toggle("d", "TPDF", state.options.tpdf_dither));
-        frame.render_widget(Paragraph::new(Line::from(row1_spans)), rows[1]);
-    }
-
-    // Row 2: Pad Order + Storage Diagnostics
-    if rows[2].height > 0 {
-        let mut row2_spans = vec![Span::styled(
-            "PAD ORDER:  ",
-            Style::default().fg(theme.fg_muted),
-        )];
-        row2_spans.extend(dsp_toggle("p", "Prefix 01-16", state.options.pad_numbered));
-
-        if let Some(ref sd) = state.detected_sd
-            && sd.is_read_only
-        {
-            row2_spans.push(Span::styled(
-                "  [SD LOCKED - FLIP WRITE LOCK SWITCH]",
-                Style::default().fg(theme.err).add_modifier(Modifier::BOLD),
-            ));
-        }
-        frame.render_widget(Paragraph::new(Line::from(row2_spans)), rows[2]);
-    }
-
-    // Row 4: Export Action / Progress Gauge
-    if rows[4].height > 0 {
-        match export_progress {
-            ExportProgress::Exporting {
-                current,
-                total,
-                current_name,
-            } => {
-                let ratio = (*current as f64 / (*total).max(1) as f64).clamp(0.0, 1.0);
-                let clean_item = sanitize_display(current_name);
-                let gauge = Gauge::default()
-                    .ratio(ratio)
-                    .gauge_style(Style::default().fg(theme.accent).bg(theme.well))
-                    .label(format!(
-                        "Conforming {current}/{total}: {clean_item}   [Esc] Cancel"
-                    ));
-                frame.render_widget(gauge, rows[4]);
-            }
-            _ => {
-                let can_export = state.can_export();
-                let btn_label = if state.detected_sd.is_none() {
-                    " No SD Card Mounted (Press [M] Mount or [B] Browse) "
-                } else if state.detected_sd.as_ref().is_some_and(|sd| sd.is_read_only) {
-                    " SD Card is Read-Only "
-                } else if state.staged_samples.is_empty() {
-                    " Stage Samples ([a] Files / [A] Folder) to Export "
-                } else {
-                    " [w / Enter] CONFORM & WRITE TO SD (16-BIT / 48kHz) "
-                };
-
-                let btn_style = if can_export {
-                    theme.active_pill_style()
-                } else {
-                    Style::default().fg(theme.fg_muted).bg(theme.well)
-                };
-
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(btn_label, btn_style))),
-                    rows[4],
-                );
-            }
-        }
-    }
-
-    // Row 5: Status Message
-    if rows[5].height > 0
-        && let Some((ref msg, is_err)) = state.status_message
-    {
+    if rows[0].height > 0 {
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                sanitize_display(msg),
-                Style::default().fg(if is_err { theme.err } else { theme.ok }),
-            ))),
-            rows[5],
+            Paragraph::new(Span::styled(
+                truncate_display(&target_line, rows[0].width as usize),
+                Style::default().fg(if state.detected_sd.is_some() {
+                    theme.ok
+                } else {
+                    theme.warn
+                }),
+            )),
+            rows[0],
         );
     }
+
+    // Parameter list
+    let is_editing_kit = state.input_mode == CrateInputMode::EditingKitName;
+    let kit_val = if is_editing_kit {
+        format!("{clean_kit}█")
+    } else {
+        clean_kit
+    };
+    let toggle_str = |b: bool| if b { "[x] On" } else { "[ ] Off" };
+
+    let items = vec![
+        export_list_row(
+            state.export_focus == ExportField::KitName,
+            "Kit Name",
+            &kit_val,
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::Normalize,
+            "Normalize",
+            &format!("{} (-0.5 dBFS)", toggle_str(state.options.normalize_peak)),
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::TrimSilence,
+            "Trim Start",
+            toggle_str(state.options.trim_start_silence),
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::MicroFades,
+            "De-Click",
+            toggle_str(state.options.micro_fades),
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::TpdfDither,
+            "TPDF Dither",
+            toggle_str(state.options.tpdf_dither),
+            theme,
+        ),
+        export_list_row(
+            state.export_focus == ExportField::PadPrefix,
+            "Pad Prefix",
+            &format!("{} (01-16)", toggle_str(state.options.pad_numbered)),
+            theme,
+        ),
+        {
+            let sel = state.export_focus == ExportField::StartExport;
+            let prefix = if sel { "▸ " } else { "  " };
+            let can = state.can_export();
+            let text = if can {
+                format!(
+                    "Write {} WAVs to SD now (Enter)",
+                    state.staged_samples.len()
+                )
+            } else if state.detected_sd.is_none() {
+                "Blocked: mount or browse SD folder first".to_string()
+            } else {
+                "Blocked: stage samples or unlock SD".to_string()
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(theme.accent)),
+                Span::styled(
+                    text,
+                    Style::default()
+                        .fg(if can { theme.accent } else { theme.fg_muted })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]))
+        },
+    ];
+
+    let mut list_state = ListState::default();
+    list_state.select(Some(state.export_focus.index()));
+    let list = List::new(items).highlight_style(theme.selected_row_style(true));
+    frame.render_stateful_widget(list, rows[1], &mut list_state);
+
+    if rows[2].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                theme.key_span("j/k"),
+                theme.label_span(" select  "),
+                theme.key_span("Space/Enter"),
+                theme.label_span(" toggle/write  "),
+                theme.key_span("e"),
+                theme.label_span(" rename  "),
+                theme.key_span("Esc"),
+                theme.label_span(" close"),
+            ])),
+            rows[2],
+        );
+    }
+}
+
+fn export_list_row<'a>(selected: bool, label: &str, value: &str, theme: &Theme) -> ListItem<'a> {
+    let prefix = if selected { "▸ " } else { "  " };
+    ListItem::new(Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{label:<13}"),
+            Style::default().fg(if selected {
+                theme.fg
+            } else {
+                theme.fg_secondary
+            }),
+        ),
+        Span::styled(value.to_string(), Style::default().fg(theme.info)),
+    ]))
 }

@@ -1,4 +1,4 @@
-//! Main Ratatui TEA application controller, modal router, event log, and verification suite.
+//! Native TUI TEA application controller, 1-line chrome, modals, and multi-shape verification suite.
 
 use std::collections::VecDeque;
 use std::io;
@@ -15,28 +15,31 @@ use crossterm::event::{
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, TableState, Wrap};
+use ratatui::widgets::{Clear, ListState, Paragraph, TableState, Wrap};
 use strum::{Display, EnumIter, IntoStaticStr};
 
 use crate::audio::command::AudioCommand;
 use crate::audio::preview_player::PreviewPlayer;
 use crate::audio::state::SharedAudioState;
-use crate::ui::crate_view::{self, CrateInputMode, CrateState, ExportProgress};
-use crate::ui::screen_view::{self, ScreenStudioState};
-use crate::ui::stream_view::{self, StreamControl, StreamMetrics};
+use crate::ui::crate_view::{
+    self, CrateInputMode, CratePane, CrateState, ExportField, ExportProgress,
+};
+use crate::ui::file_browser::{BrowserFilter, FileBrowserState, render_file_browser};
+use crate::ui::screen_view::{self, OledParam, ScreenStudioState};
+use crate::ui::stream_view::{self, StreamItem, StreamMetrics};
 use crate::ui::terminal::TerminalGuard;
-use crate::ui::theme::{Theme, sanitize_display};
+use crate::ui::theme::{Theme, sanitize_display, truncate_display};
 use crate::ui::worker::{LogLevel, UiEffect, UiWorker, WorkerEvent, is_supported_audio_extension};
 
 const MAX_EVENT_LOG: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display, EnumIter, IntoStaticStr)]
 pub enum AppTab {
-    #[strum(to_string = "STREAM HUD")]
+    #[strum(to_string = "Stream")]
     StreamHud,
-    #[strum(to_string = "SAMPLE CRATE")]
+    #[strum(to_string = "Crate")]
     SampleCrate,
-    #[strum(to_string = "OLED STUDIO")]
+    #[strum(to_string = "OLED")]
     OledStudio,
 }
 
@@ -58,6 +61,14 @@ impl AppTab {
     }
 }
 
+/// What a native TUI modal file/directory picker returns upon confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerPurpose {
+    OledImage,
+    OledExportDir,
+    SdMountFolder,
+}
+
 /// Active modal dialog owning all keyboard focus until dismissed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveModal {
@@ -67,6 +78,8 @@ pub enum ActiveModal {
     HardwareGuide,
     ConfirmClearCrate,
     EventLog,
+    ExportCrate,
+    FilePicker(PickerPurpose),
 }
 
 /// Durable log entry preserved in the in-app Event Log ring buffer.
@@ -82,6 +95,7 @@ pub struct LogEntry {
 pub struct HitAreas {
     pub tabs: [Rect; 3],
     pub gain_bar: Option<Rect>,
+    pub browser_list: Option<Rect>,
     pub waveform: Option<Rect>,
     pub sample_table: Option<Rect>,
     pub oled_bezel: Option<Rect>,
@@ -95,10 +109,14 @@ pub struct Sp404TuiApp {
     theme: Theme,
 
     crate_state: CrateState,
+    crate_browser_list_state: ListState,
     crate_table_state: TableState,
     screen_state: ScreenStudioState,
+    modal_browser: Option<FileBrowserState>,
+    modal_browser_list_state: ListState,
+
     current_tab: AppTab,
-    stream_focus: StreamControl,
+    stream_focus: StreamItem,
     active_modal: ActiveModal,
 
     // Smooth peak hold
@@ -118,6 +136,7 @@ pub struct Sp404TuiApp {
     event_log: VecDeque<LogEntry>,
     log_scroll: usize,
     last_sd_label: Option<String>,
+    transient_notice: Option<(LogLevel, String, Instant)>,
 
     mouse_enabled: bool,
     pending_toggle_mouse: bool,
@@ -155,10 +174,13 @@ impl Sp404TuiApp {
             worker,
             theme,
             crate_state,
+            crate_browser_list_state: ListState::default(),
             crate_table_state: TableState::default(),
             screen_state: ScreenStudioState::default(),
+            modal_browser: None,
+            modal_browser_list_state: ListState::default(),
             current_tab: AppTab::StreamHud,
-            stream_focus: StreamControl::Gain,
+            stream_focus: StreamItem::Gain,
             active_modal: ActiveModal::None,
             peak_hold_l: -60.0,
             peak_hold_r: -60.0,
@@ -170,6 +192,7 @@ impl Sp404TuiApp {
             event_log: VecDeque::with_capacity(MAX_EVENT_LOG),
             log_scroll: 0,
             last_sd_label: None,
+            transient_notice: None,
             mouse_enabled: true,
             pending_toggle_mouse: false,
             hit_areas: HitAreas::default(),
@@ -187,7 +210,7 @@ impl Sp404TuiApp {
         let rb = ringbuf::HeapRb::<f32>::new(64);
         let (prod, _cons) = rb.split();
         let preview_player = PreviewPlayer::new(prod);
-        let crate_state = CrateState::default();
+        let crate_state = CrateState::with_start_dir(std::env::temp_dir());
 
         Self {
             state,
@@ -196,10 +219,13 @@ impl Sp404TuiApp {
             worker: UiWorker::disconnected_for_test(),
             theme: Theme::roland_truecolor(),
             crate_state,
+            crate_browser_list_state: ListState::default(),
             crate_table_state: TableState::default(),
             screen_state: ScreenStudioState::default(),
+            modal_browser: None,
+            modal_browser_list_state: ListState::default(),
             current_tab: AppTab::StreamHud,
-            stream_focus: StreamControl::Gain,
+            stream_focus: StreamItem::Gain,
             active_modal: ActiveModal::None,
             peak_hold_l: -60.0,
             peak_hold_r: -60.0,
@@ -211,6 +237,7 @@ impl Sp404TuiApp {
             event_log: VecDeque::with_capacity(MAX_EVENT_LOG),
             log_scroll: 0,
             last_sd_label: None,
+            transient_notice: None,
             mouse_enabled: true,
             pending_toggle_mouse: false,
             hit_areas: HitAreas::default(),
@@ -219,18 +246,22 @@ impl Sp404TuiApp {
     }
 
     pub fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        let msg_clean = sanitize_display(&message.into());
         let secs = self.started_at.elapsed().as_secs();
         let mins = secs / 60;
         let rem = secs % 60;
         let entry = LogEntry {
             level,
             timestamp: format!("+{mins:02}:{rem:02}"),
-            message: sanitize_display(&message.into()),
+            message: msg_clean.clone(),
         };
         if self.event_log.len() >= MAX_EVENT_LOG {
             self.event_log.pop_front();
         }
         self.event_log.push_back(entry);
+        if matches!(level, LogLevel::Success | LogLevel::Warn | LogLevel::Error) {
+            self.transient_notice = Some((level, msg_clean, Instant::now()));
+        }
     }
 
     pub fn run(&mut self, guard: &mut TerminalGuard) -> io::Result<()> {
@@ -277,6 +308,27 @@ impl Sp404TuiApp {
             }
         }
         Ok(())
+    }
+
+    fn open_file_picker(&mut self, purpose: PickerPurpose) {
+        let filter = match purpose {
+            PickerPurpose::OledImage => BrowserFilter::Images,
+            PickerPurpose::OledExportDir | PickerPurpose::SdMountFolder => {
+                BrowserFilter::DirectoriesOnly
+            }
+        };
+        let start = match purpose {
+            PickerPurpose::SdMountFolder => PathBuf::from("/run/media"),
+            _ => self.crate_state.browser.current_dir.clone(),
+        };
+        let start_dir = if start.is_dir() {
+            start
+        } else {
+            FileBrowserState::default_start_dir()
+        };
+        self.modal_browser = Some(FileBrowserState::new(start_dir, filter));
+        self.modal_browser_list_state = ListState::default();
+        self.active_modal = ActiveModal::FilePicker(purpose);
     }
 
     fn process_worker_events(&mut self) {
@@ -351,7 +403,7 @@ impl Sp404TuiApp {
                     self.screen_state
                         .sync_default_project(self.crate_state.detected_sd.as_ref());
                     self.crate_state.status_message = Some((message.clone(), false));
-                    self.push_log(LogLevel::Info, message);
+                    self.push_log(LogLevel::Success, message);
                 }
                 WorkerEvent::AudioIngestStarted(count) => {
                     self.crate_state.ingesting_count = count;
@@ -370,7 +422,7 @@ impl Sp404TuiApp {
                 }
                 WorkerEvent::AudioIngestFinished { added } => {
                     self.crate_state.ingesting_count = 0;
-                    let msg = format!("Staged {added} audio sample(s)");
+                    let msg = format!("Staged {added} sample(s)");
                     self.crate_state.status_message = Some((msg.clone(), false));
                     self.push_log(LogLevel::Success, msg);
                 }
@@ -424,7 +476,7 @@ impl Sp404TuiApp {
             }
         }
 
-        // Transition batch Conform & Export status cleanly outside render()
+        // Transition batch Conform & Export completion cleanly outside render()
         let transition = {
             let mut lock = self.crate_state.export_status.lock();
             match &*lock {
@@ -507,15 +559,11 @@ impl Sp404TuiApp {
             return;
         }
 
-        frame.render_widget(
-            Block::default().style(Style::default().bg(self.theme.bg)),
-            root_area,
-        );
-
+        // Minimal 2-row chrome: 1-line Header + Fill Body + 1-line Footer
         let zones = Layout::vertical([
-            Constraint::Length(4),
+            Constraint::Length(1),
             Constraint::Fill(1),
-            Constraint::Length(2),
+            Constraint::Length(1),
         ])
         .split(root_area);
 
@@ -547,7 +595,10 @@ impl Sp404TuiApp {
                     frame,
                     zones[1],
                     &self.crate_state,
-                    &mut self.crate_table_state,
+                    (
+                        &mut self.crate_browser_list_state,
+                        &mut self.crate_table_state,
+                    ),
                     &self.preview_player,
                     &self.theme,
                     &mut self.hit_areas,
@@ -573,202 +624,244 @@ impl Sp404TuiApp {
             ActiveModal::HardwareGuide => self.draw_hardware_guide_modal(frame, root_area),
             ActiveModal::ConfirmClearCrate => self.draw_confirm_clear_modal(frame, root_area),
             ActiveModal::EventLog => self.draw_event_log_modal(frame, root_area),
+            ActiveModal::ExportCrate => {
+                crate_view::render_export_modal(frame, root_area, &self.crate_state, &self.theme);
+            }
+            ActiveModal::FilePicker(purpose) => {
+                self.draw_file_picker_modal(frame, root_area, purpose);
+            }
         }
     }
 
     fn draw_header(&mut self, frame: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(self.theme.border))
-            .style(Style::default().bg(self.theme.surface));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(2)]).split(inner);
-
-        let header_cols =
-            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
-                .split(rows[0]);
-
-        let is_connected = self.state.is_connected();
-        let (usb_dot, usb_col) = if is_connected {
-            ("● USB 48kHz", self.theme.ok)
+        let w = area.width;
+        let (brand_str, tab_labels, right_min_w) = if w >= 90 {
+            (
+                " SP-404MKII │ ",
+                [" 1 Stream ", " 2 Crate ", " 3 OLED "],
+                32u16,
+            )
+        } else if w >= 60 {
+            (" SP404 │ ", [" 1 Stream ", " 2 Crate ", " 3 OLED "], 22u16)
         } else {
-            ("○ USB WAIT", self.theme.fg_muted)
+            ("", ["1 Str ", "2 Crt ", "3 Oled"], 8u16)
         };
 
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    " SP-404MKII",
-                    Style::default()
-                        .fg(self.theme.fg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    " STREAMER",
-                    Style::default()
-                        .fg(self.theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(
-                    usb_dot,
-                    Style::default().fg(usb_col).add_modifier(Modifier::BOLD),
-                ),
-            ])),
-            header_cols[0],
-        );
+        let cols = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(right_min_w.min(w / 2)),
+        ])
+        .split(area);
 
-        let mut sd_spans = Vec::new();
-        if let Some(ref sd) = self.crate_state.detected_sd {
-            sd_spans.push(Span::styled("● ", Style::default().fg(self.theme.ok)));
-            sd_spans.push(Span::styled(
-                format!(
-                    "SD:{} ({}) ",
-                    sanitize_display(&sd.label),
-                    sd.free_space_formatted()
-                ),
+        // Left: Brand + clickable tabs in a single 1-line strip
+        let mut tab_spans = Vec::new();
+        if !brand_str.is_empty() {
+            tab_spans.push(Span::styled(
+                brand_str,
                 Style::default()
-                    .fg(self.theme.fg)
+                    .fg(self.theme.accent)
                     .add_modifier(Modifier::BOLD),
             ));
-            if sd.is_read_only {
-                sd_spans.push(Span::styled(
-                    "[RO] ",
-                    Style::default()
-                        .fg(self.theme.err)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            sd_spans.push(self.theme.key_span("E"));
-            sd_spans.push(self.theme.label_span(" Eject "));
-        } else if let Some(unmounted) = self.crate_state.unmounted_cards.first() {
-            sd_spans.push(Span::styled(
-                format!("○ CARD:{} ", sanitize_display(&unmounted.label)),
-                Style::default().fg(self.theme.warn),
-            ));
-            sd_spans.push(self.theme.key_span("M"));
-            sd_spans.push(self.theme.label_span(" Mount "));
-            sd_spans.push(self.theme.key_span("B"));
-            sd_spans.push(self.theme.label_span(" Browse "));
-        } else {
-            sd_spans.push(Span::styled(
-                "○ SD: None ",
-                Style::default().fg(self.theme.fg_muted),
-            ));
-            sd_spans.push(self.theme.key_span("B"));
-            sd_spans.push(self.theme.label_span(" Browse "));
         }
-        sd_spans.push(self.theme.key_span("R"));
-        sd_spans.push(self.theme.label_span(" Scan "));
 
-        frame.render_widget(
-            Paragraph::new(Line::from(sd_spans)).alignment(Alignment::Right),
-            header_cols[1],
-        );
+        let tabs = [AppTab::StreamHud, AppTab::SampleCrate, AppTab::OledStudio];
+        let mut x_cursor = cols[0].x + brand_str.chars().count() as u16;
+        for (i, &tab) in tabs.iter().enumerate() {
+            let lbl = tab_labels[i];
+            let lbl_w = lbl.chars().count() as u16;
+            self.hit_areas.tabs[i] = Rect {
+                x: x_cursor,
+                y: cols[0].y,
+                width: lbl_w,
+                height: 1,
+            };
+            x_cursor = x_cursor.saturating_add(lbl_w + 1);
 
-        let tab_cols = Layout::horizontal([
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-            Constraint::Ratio(1, 3),
-        ])
-        .split(rows[1]);
-
-        let tabs = [
-            (AppTab::StreamHud, "1", "STREAM HUD"),
-            (AppTab::SampleCrate, "2", "SAMPLE CRATE"),
-            (AppTab::OledStudio, "3", "OLED STUDIO"),
-        ];
-
-        for (i, &(tab, key, label)) in tabs.iter().enumerate() {
-            self.hit_areas.tabs[i] = tab_cols[i];
-            let selected = self.current_tab == tab;
-            let style = if selected {
+            let style = if self.current_tab == tab {
                 self.theme.active_pill_style()
             } else {
-                Style::default()
-                    .fg(self.theme.fg_secondary)
-                    .bg(self.theme.well)
+                Style::default().fg(self.theme.fg_secondary)
             };
-            let tab_line = Line::from(Span::styled(format!(" [{key}] {label} "), style));
-            frame.render_widget(
-                Paragraph::new(tab_line)
-                    .alignment(Alignment::Center)
-                    .style(style),
-                tab_cols[i],
-            );
+            tab_spans.push(Span::styled(lbl, style));
+            tab_spans.push(Span::raw(" "));
         }
+
+        frame.render_widget(Paragraph::new(Line::from(tab_spans)), cols[0]);
+
+        // Right: Live USB + SD hardware telemetry
+        let is_connected = self.state.is_connected();
+        let mut right_spans = Vec::new();
+        if w >= 90 {
+            let (usb_txt, usb_col) = if is_connected {
+                ("● USB 48k", self.theme.ok)
+            } else {
+                ("○ USB WAIT", self.theme.fg_muted)
+            };
+            right_spans.push(Span::styled(usb_txt, Style::default().fg(usb_col)));
+            right_spans.push(Span::raw("  "));
+            if let Some(ref sd) = self.crate_state.detected_sd {
+                let ro = if sd.is_read_only { " [RO]" } else { "" };
+                right_spans.push(Span::styled(
+                    format!(
+                        "● SD:{} ({}){ro} ",
+                        truncate_display(&sd.label, 10),
+                        sd.free_space_formatted()
+                    ),
+                    Style::default().fg(if sd.is_read_only {
+                        self.theme.err
+                    } else {
+                        self.theme.ok
+                    }),
+                ));
+            } else if let Some(unmounted) = self.crate_state.unmounted_cards.first() {
+                right_spans.push(Span::styled(
+                    format!("○ {} [M mount] ", truncate_display(&unmounted.label, 8)),
+                    Style::default().fg(self.theme.warn),
+                ));
+            } else {
+                right_spans.push(Span::styled(
+                    "○ SD None ",
+                    Style::default().fg(self.theme.fg_muted),
+                ));
+            }
+        } else if w >= 60 {
+            let (usb_txt, usb_col) = if is_connected {
+                ("● USB", self.theme.ok)
+            } else {
+                ("○ USB", self.theme.fg_muted)
+            };
+            right_spans.push(Span::styled(usb_txt, Style::default().fg(usb_col)));
+            right_spans.push(Span::raw(" "));
+            if let Some(ref sd) = self.crate_state.detected_sd {
+                right_spans.push(Span::styled(
+                    format!("● SD {} ", sd.free_space_formatted()),
+                    Style::default().fg(self.theme.ok),
+                ));
+            } else {
+                right_spans.push(Span::styled(
+                    "○ No SD ",
+                    Style::default().fg(self.theme.fg_muted),
+                ));
+            }
+        } else {
+            right_spans.push(Span::styled(
+                if is_connected { "●U " } else { "○U " },
+                Style::default().fg(if is_connected {
+                    self.theme.ok
+                } else {
+                    self.theme.fg_muted
+                }),
+            ));
+            right_spans.push(Span::styled(
+                if self.crate_state.detected_sd.is_some() {
+                    "●S "
+                } else {
+                    "○S "
+                },
+                Style::default().fg(if self.crate_state.detected_sd.is_some() {
+                    self.theme.ok
+                } else {
+                    self.theme.fg_muted
+                }),
+            ));
+        }
+
+        frame.render_widget(
+            Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+            cols[1],
+        );
     }
 
     fn draw_footer(&self, frame: &mut ratatui::Frame, area: Rect) {
-        let cols = Layout::horizontal([Constraint::Fill(1), Constraint::Length(28)]).split(area);
+        let show_notice = self.transient_notice.as_ref().is_some_and(|(lvl, _, ts)| {
+            *lvl == LogLevel::Error || ts.elapsed() < Duration::from_secs(6)
+        });
 
-        let (badge, detail) = match self.current_tab {
-            AppTab::StreamHud => (
-                "DISCORD / OBS:",
-                "Stream SP-404MKII audio via PipeWire node",
-            ),
-            AppTab::SampleCrate => ("CONFORM TARGET:", "48kHz • 16-bit PCM (SD Native)"),
-            AppTab::OledStudio => ("OLED TARGET:", "128×64 • 1-bit BMP (PROJECT_XX/PICTURE)"),
-        };
-
-        let mouse_label = if self.mouse_enabled {
-            " Mouse:ON  "
+        let right_w = if area.width >= 90 && show_notice {
+            34u16
+        } else if area.width >= 60 {
+            16u16
         } else {
-            " Mouse:OFF  "
+            8u16
         };
 
-        let left_lines = vec![
-            Line::from(vec![
-                Span::styled(
-                    format!(" {badge} "),
-                    Style::default()
-                        .fg(self.theme.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(detail, Style::default().fg(self.theme.fg_muted)),
-            ]),
-            Line::from(vec![
-                Span::raw(" "),
-                self.theme.key_span("1/2/3"),
-                self.theme.label_span(" Tabs  "),
-                self.theme.key_span("L"),
-                self.theme.label_span(" Log  "),
-                self.theme.key_span("F2"),
-                self.theme.label_span(mouse_label),
-                self.theme.key_span("?"),
-                self.theme.label_span(" Help  "),
-                self.theme.key_span("q"),
-                self.theme.label_span(" Quit"),
-            ]),
-        ];
+        let cols =
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(right_w)]).split(area);
 
-        let right_lines = vec![
-            Line::from(vec![
-                Span::styled("with ", Style::default().fg(self.theme.fg_muted)),
-                Span::styled("♥ ", Style::default().fg(self.theme.err)),
-                Span::styled(
-                    "frStudios ",
-                    Style::default()
-                        .fg(self.theme.accent_alt)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
+        let mut left_spans = vec![Span::raw(" ")];
+        let hints: &[(&str, &str)] = match self.current_tab {
+            AppTab::StreamHud => &[
+                ("j/k", " row  "),
+                ("h/l", " adjust  "),
+                ("m", " mute  "),
+                ("0", " unity  "),
+                ("?", " help"),
+            ],
+            AppTab::SampleCrate => match self.crate_state.active_pane {
+                CratePane::Browser => &[
+                    ("j/k", " move  "),
+                    ("l/Enter", " stage  "),
+                    ("Space", " preview  "),
+                    ("h", " up  "),
+                    ("Tab", " crate  "),
+                    ("w", " export  "),
+                    ("?", " help"),
+                ],
+                CratePane::Staged => &[
+                    ("j/k", " move  "),
+                    ("Space", " play  "),
+                    ("Del", " drop  "),
+                    ("/", " filter  "),
+                    ("h", " chop  "),
+                    ("w", " export  "),
+                    ("Tab", " files"),
+                ],
+            },
+            AppTab::OledStudio => &[
+                ("j/k", " param  "),
+                ("h/l", " adjust  "),
+                ("Space", " play  "),
+                ("o", " file  "),
+                ("p", " paste  "),
+                ("w", " sync  "),
+                ("?", " help"),
+            ],
+        };
+
+        for &(k, l) in hints {
+            left_spans.push(self.theme.key_span(k));
+            left_spans.push(self.theme.label_span(l));
+        }
+
+        frame.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
+
+        let right_line = if show_notice
+            && let Some((lvl, ref msg, _)) = self.transient_notice
+            && area.width >= 75
+        {
+            let col = match lvl {
+                LogLevel::Success => self.theme.ok,
+                LogLevel::Warn => self.theme.warn,
+                LogLevel::Error => self.theme.err,
+                LogLevel::Info => self.theme.fg_muted,
+            };
             Line::from(Span::styled(
-                concat!("v", env!("CARGO_PKG_VERSION"), " Ratatui TUI "),
-                Style::default().fg(self.theme.fg_muted),
-            )),
-        ];
+                format!("{} ", truncate_display(msg, cols[1].width as usize)),
+                Style::default().fg(col),
+            ))
+        } else if area.width >= 60 {
+            Line::from(vec![
+                self.theme.key_span("L"),
+                self.theme.label_span(" log  "),
+                self.theme.key_span("q"),
+                self.theme.label_span(" quit "),
+            ])
+        } else {
+            Line::from(vec![self.theme.key_span("q"), self.theme.label_span(" ")])
+        };
 
         frame.render_widget(
-            Paragraph::new(left_lines).style(Style::default().bg(self.theme.surface)),
-            cols[0],
-        );
-        frame.render_widget(
-            Paragraph::new(right_lines)
-                .alignment(Alignment::Right)
-                .style(Style::default().bg(self.theme.surface)),
+            Paragraph::new(right_line).alignment(Alignment::Right),
             cols[1],
         );
     }
@@ -784,10 +877,65 @@ impl Sp404TuiApp {
         }
     }
 
-    fn draw_help_modal(&self, frame: &mut ratatui::Frame, area: Rect) {
-        let popup = Self::centered_popup(area, 74, 18);
+    fn draw_file_picker_modal(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+        purpose: PickerPurpose,
+    ) {
+        let popup = Self::centered_popup(area, 68, 20);
         frame.render_widget(Clear, popup);
-        let block = self.theme.rack_block("KEYBOARD & MOUSE CONTROLS (?)", true);
+
+        let title = match purpose {
+            PickerPurpose::OledImage => "SELECT OLED IMAGE / GIF",
+            PickerPurpose::OledExportDir => "CHOOSE OLED EXPORT FOLDER",
+            PickerPurpose::SdMountFolder => "CHOOSE SD CARD FOLDER",
+        };
+        let block = self.theme.modal_block(title);
+        let inner = block.inner(popup);
+        frame.render_widget(block, popup);
+
+        let rows = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).split(inner);
+
+        if let Some(ref browser) = self.modal_browser {
+            render_file_browser(
+                frame,
+                rows[0],
+                browser,
+                &mut self.modal_browser_list_state,
+                true,
+                "FILES",
+                &self.theme,
+            );
+        }
+
+        if rows[1].height > 0 {
+            let confirm_hint = match purpose {
+                PickerPurpose::OledImage => " load  ",
+                PickerPurpose::OledExportDir | PickerPurpose::SdMountFolder => {
+                    " enter  s use dir  "
+                }
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    self.theme.key_span("j/k"),
+                    self.theme.label_span(" move  "),
+                    self.theme.key_span("h"),
+                    self.theme.label_span(" up  "),
+                    self.theme.key_span("l/Enter"),
+                    self.theme.label_span(confirm_hint),
+                    self.theme.key_span("Esc"),
+                    self.theme.label_span(" cancel"),
+                ])),
+                rows[1],
+            );
+        }
+    }
+
+    fn draw_help_modal(&self, frame: &mut ratatui::Frame, area: Rect) {
+        let popup = Self::centered_popup(area, 74, 17);
+        frame.render_widget(Clear, popup);
+        let block = self.theme.modal_block("CONTROLS (?)");
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
 
@@ -798,37 +946,37 @@ impl Sp404TuiApp {
                     .fg(self.theme.accent)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  1/2/3 / Tab   Tabs | M Mount | E Eject | B Browse | R Scan | F2 Mouse"),
-            Line::from("  L             Event Log | ? Help | q / Ctrl+C Quit cleanly"),
+            Line::from("  1/2/3   Tabs | M Mount | E Eject | B Browse SD | R Scan SD | F2 Mouse"),
+            Line::from("  L       Event Log | ? Help | q / Ctrl+C Quit cleanly"),
             Line::from(""),
             Line::from(Span::styled(
-                "1. STREAM HUD",
+                "1. STREAM",
                 Style::default()
                     .fg(self.theme.accent)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  ↑/↓ Row | ←/→ Adjust Gain / Cycle Sink | 0 Unity Gain | m Mute | c Clip"),
+            Line::from("  j/k Row | h/l Adjust Gain / Cycle Sink | 0 Unity Gain | m Mute Speakers"),
             Line::from(""),
             Line::from(Span::styled(
-                "2. SAMPLE CRATE",
+                "2. CRATE (yazi-style Browser + Staged Pads)",
                 Style::default()
                     .fg(self.theme.accent)
                     .add_modifier(Modifier::BOLD),
             )),
-            Line::from("  ↑/↓ Select | Ctrl+↑/↓ Reorder | Space Audition | Del Remove | / Filter"),
-            Line::from("  a +Files  A +Folder | h Auto-Chop  [/] Slices  g Grid/Trans  X Export"),
-            Line::from("  e Kit Name | n Norm t Trim f De-Click d TPDF p Pad 01-16 | w Write SD"),
+            Line::from("  Tab Switch pane | j/k Move | h/l Dir nav | Enter Stage | a Stage folder"),
+            Line::from("  Space Preview/Play | Del Remove | C Clear | / Filter | h Auto-Chop"),
+            Line::from("  [/] Slices | g Grid/Trans | -/+ Sens | X Chop export | w Export modal"),
             Line::from(""),
             Line::from(Span::styled(
-                "3. OLED STUDIO (128×64 BRAILLE)",
+                "3. OLED STUDIO (128×64 Braille)",
                 Style::default()
                     .fg(self.theme.accent)
                     .add_modifier(Modifier::BOLD),
             )),
+            Line::from("  j/k Select param | h/l Adjust | Enter Activate | Space Play/Pause"),
             Line::from(
-                "  Space Play/Pause | ←/→ Frame | [/] FPS | t Amber | o Load p Paste d Preset",
+                "  o Browse image | p Paste clipboard | 0 Reset | w Sync SD | g Hardware steps",
             ),
-            Line::from("  m Mode -/+ Thresh ,/. Contr i Invert 0 Reset | s/S Slot k Pack w Sync"),
         ];
 
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
@@ -837,9 +985,7 @@ impl Sp404TuiApp {
     fn draw_hardware_guide_modal(&self, frame: &mut ratatui::Frame, area: Rect) {
         let popup = Self::centered_popup(area, 68, 9);
         frame.render_widget(Clear, popup);
-        let block = self
-            .theme
-            .rack_block("SP-404MKII HARDWARE IMPORT STEPS", true);
+        let block = self.theme.modal_block("SP-404MKII HARDWARE IMPORT STEPS");
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
 
@@ -860,7 +1006,7 @@ impl Sp404TuiApp {
                         .fg(self.theme.accent_alt)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::raw("Press [w / Enter] in OLED Studio to write 1-bit BMPs into PICTURE/."),
+                Span::raw("Press w in OLED Studio to write 1-bit BMPs into PICTURE/."),
             ]),
             Line::from(vec![
                 Span::styled(
@@ -885,7 +1031,7 @@ impl Sp404TuiApp {
             Line::from(""),
             Line::from(vec![
                 self.theme.key_span("g / Esc"),
-                self.theme.label_span(" Close steps guide"),
+                self.theme.label_span(" Close"),
             ]),
         ];
 
@@ -895,7 +1041,7 @@ impl Sp404TuiApp {
     fn draw_confirm_clear_modal(&self, frame: &mut ratatui::Frame, area: Rect) {
         let popup = Self::centered_popup(area, 54, 7);
         frame.render_widget(Clear, popup);
-        let block = self.theme.rack_block("CONFIRM CLEAR SAMPLE CRATE", true);
+        let block = self.theme.modal_block("CONFIRM CLEAR SAMPLE CRATE");
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
 
@@ -926,7 +1072,7 @@ impl Sp404TuiApp {
         let popup = Self::centered_popup(area, 76, 16);
         frame.render_widget(Clear, popup);
         let title = format!("EVENT LOG ({}/{})", self.event_log.len(), MAX_EVENT_LOG);
-        let block = self.theme.rack_block(&title, true);
+        let block = self.theme.modal_block(&title);
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
 
@@ -968,10 +1114,10 @@ impl Sp404TuiApp {
         if rows[1].height > 0 {
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    self.theme.key_span("↑/↓"),
-                    self.theme.label_span(" Scroll  "),
+                    self.theme.key_span("j/k"),
+                    self.theme.label_span(" scroll  "),
                     self.theme.key_span("L / Esc"),
-                    self.theme.label_span(" Close"),
+                    self.theme.label_span(" close"),
                 ])),
                 rows[1],
             );
@@ -979,7 +1125,6 @@ impl Sp404TuiApp {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        // Ctrl+C always quits cleanly regardless of modal or text input mode
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {
@@ -995,13 +1140,11 @@ impl Sp404TuiApp {
             return;
         }
 
-        // Route input strictly to the active modal when open
         if self.active_modal != ActiveModal::None {
             self.handle_modal_key(key);
             return;
         }
 
-        // Route text input exclusively while typing inside Sample Crate
         if self.current_tab == AppTab::SampleCrate
             && self.crate_state.input_mode != CrateInputMode::Normal
         {
@@ -1009,7 +1152,6 @@ impl Sp404TuiApp {
             return;
         }
 
-        // Cancel in-flight export on Esc
         if key.code == KeyCode::Esc && self.crate_state.export_status.lock().is_exporting() {
             self.crate_state
                 .export_cancel_flag
@@ -1017,7 +1159,7 @@ impl Sp404TuiApp {
             return;
         }
 
-        // Global navigation, modals & SD storage keys
+        // Global keys (only when no modal and no text input active)
         match key.code {
             KeyCode::Char('1') => {
                 self.current_tab = AppTab::StreamHud;
@@ -1032,7 +1174,11 @@ impl Sp404TuiApp {
                 return;
             }
             KeyCode::Tab => {
-                self.current_tab = self.current_tab.next();
+                if self.current_tab == AppTab::SampleCrate {
+                    self.crate_state.active_pane = self.crate_state.active_pane.toggle();
+                } else {
+                    self.current_tab = self.current_tab.next();
+                }
                 return;
             }
             KeyCode::BackTab => {
@@ -1057,8 +1203,7 @@ impl Sp404TuiApp {
                     self.worker
                         .send(UiEffect::MountSd(unmounted.device_node.clone()));
                 } else {
-                    self.crate_state.status_message =
-                        Some(("No unmounted card candidate found".to_string(), true));
+                    self.push_log(LogLevel::Warn, "No unmounted card candidate found");
                 }
                 return;
             }
@@ -1075,12 +1220,12 @@ impl Sp404TuiApp {
                 return;
             }
             KeyCode::Char('B') => {
-                self.worker.send(UiEffect::BrowseSdFolder);
+                self.open_file_picker(PickerPurpose::SdMountFolder);
                 return;
             }
             KeyCode::Char('R') => {
                 self.worker.send(UiEffect::ScanSd);
-                self.push_log(LogLevel::Info, "Requested SD card rescan");
+                self.push_log(LogLevel::Info, "Rescanning SD storage devices…");
                 return;
             }
             _ => {}
@@ -1136,7 +1281,162 @@ impl Sp404TuiApp {
                 }
                 _ => {}
             },
+            ActiveModal::ExportCrate => self.handle_export_modal_key(key),
+            ActiveModal::FilePicker(purpose) => self.handle_file_picker_key(key, purpose),
         }
+    }
+
+    fn handle_export_modal_key(&mut self, key: KeyEvent) {
+        if self.crate_state.input_mode == CrateInputMode::EditingKitName {
+            self.handle_crate_text_input(key);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.active_modal = ActiveModal::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.crate_state.export_focus = self.crate_state.export_focus.next();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.crate_state.export_focus = self.crate_state.export_focus.prev();
+            }
+            KeyCode::Char('e') => {
+                self.crate_state.export_focus = ExportField::KitName;
+                self.crate_state.input_mode = CrateInputMode::EditingKitName;
+            }
+            KeyCode::Char('B') => {
+                self.open_file_picker(PickerPurpose::SdMountFolder);
+            }
+            KeyCode::Char(' ')
+            | KeyCode::Enter
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l') => match self.crate_state.export_focus {
+                ExportField::KitName => {
+                    if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                        self.crate_state.input_mode = CrateInputMode::EditingKitName;
+                    }
+                }
+                ExportField::Normalize => {
+                    self.crate_state.options.normalize_peak =
+                        !self.crate_state.options.normalize_peak;
+                }
+                ExportField::TrimSilence => {
+                    self.crate_state.options.trim_start_silence =
+                        !self.crate_state.options.trim_start_silence;
+                }
+                ExportField::MicroFades => {
+                    self.crate_state.options.micro_fades = !self.crate_state.options.micro_fades;
+                }
+                ExportField::TpdfDither => {
+                    self.crate_state.options.tpdf_dither = !self.crate_state.options.tpdf_dither;
+                }
+                ExportField::PadPrefix => {
+                    self.crate_state.options.pad_numbered = !self.crate_state.options.pad_numbered;
+                }
+                ExportField::StartExport => {
+                    if matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                        && self.crate_state.can_export()
+                    {
+                        self.crate_state.execute_export();
+                        self.active_modal = ActiveModal::None;
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn handle_file_picker_key(&mut self, key: KeyEvent, purpose: PickerPurpose) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.modal_browser = None;
+                self.active_modal = ActiveModal::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(ref mut b) = self.modal_browser {
+                    b.move_down();
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(ref mut b) = self.modal_browser {
+                    b.move_up();
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => {
+                if let Some(ref mut b) = self.modal_browser {
+                    b.go_parent();
+                }
+            }
+            KeyCode::Char('.') => {
+                if let Some(ref mut b) = self.modal_browser {
+                    b.toggle_hidden();
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(ref mut b) = self.modal_browser
+                    && let Some(file_path) = b.enter_selected()
+                    && purpose == PickerPurpose::OledImage
+                {
+                    self.worker.send(UiEffect::LoadOledFile(file_path));
+                    self.modal_browser = None;
+                    self.active_modal = ActiveModal::None;
+                }
+            }
+            KeyCode::Char('s') => {
+                if matches!(
+                    purpose,
+                    PickerPurpose::OledExportDir | PickerPurpose::SdMountFolder
+                ) && let Some(ref b) = self.modal_browser
+                {
+                    let dir = b
+                        .selected_entry()
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.path.clone())
+                        .unwrap_or_else(|| b.current_dir.clone());
+                    self.apply_picked_directory(purpose, dir);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let picked_file = self.modal_browser.as_mut().and_then(|b| b.enter_selected());
+                if let Some(path) = picked_file
+                    && purpose == PickerPurpose::OledImage
+                {
+                    self.worker.send(UiEffect::LoadOledFile(path));
+                    self.modal_browser = None;
+                    self.active_modal = ActiveModal::None;
+                } else if matches!(
+                    purpose,
+                    PickerPurpose::OledExportDir | PickerPurpose::SdMountFolder
+                ) && key.code == KeyCode::Char(' ')
+                    && let Some(ref b) = self.modal_browser
+                {
+                    let dir = b.current_dir.clone();
+                    self.apply_picked_directory(purpose, dir);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_picked_directory(&mut self, purpose: PickerPurpose, dir: PathBuf) {
+        match purpose {
+            PickerPurpose::OledExportDir => {
+                self.worker.send(UiEffect::ExportOledToDir {
+                    frames: self.screen_state.mono_frames.clone(),
+                    dir,
+                    target: self.screen_state.export_target,
+                });
+            }
+            PickerPurpose::SdMountFolder => {
+                self.worker.send(UiEffect::SelectSdFolder(dir));
+            }
+            PickerPurpose::OledImage => {}
+        }
+        self.modal_browser = None;
+        self.active_modal = ActiveModal::None;
     }
 
     fn handle_crate_text_input(&mut self, key: KeyEvent) {
@@ -1182,198 +1482,204 @@ impl Sp404TuiApp {
             KeyCode::Up | KeyCode::Char('k') => self.stream_focus = self.stream_focus.prev(),
             KeyCode::Down | KeyCode::Char('j') => self.stream_focus = self.stream_focus.next(),
             KeyCode::Left | KeyCode::Char('h') => match self.stream_focus {
-                StreamControl::Gain => self.adjust_gain(-5.0),
-                StreamControl::Sink => self.cycle_sink(-1),
-                StreamControl::Speakers => self.toggle_speakers(),
+                StreamItem::Gain => self.adjust_gain(-5.0),
+                StreamItem::Sink => self.cycle_sink(-1),
+                StreamItem::Speakers => self.toggle_speakers(),
+                StreamItem::ResetClip => self.reset_clips(),
             },
             KeyCode::Right | KeyCode::Char('l') => match self.stream_focus {
-                StreamControl::Gain => self.adjust_gain(5.0),
-                StreamControl::Sink => self.cycle_sink(1),
-                StreamControl::Speakers => self.toggle_speakers(),
+                StreamItem::Gain => self.adjust_gain(5.0),
+                StreamItem::Sink => self.cycle_sink(1),
+                StreamItem::Speakers => self.toggle_speakers(),
+                StreamItem::ResetClip => self.reset_clips(),
             },
             KeyCode::Char('0') => {
                 self.volume_percent = 100.0;
                 self.state.set_monitor_gain(1.0);
             }
             KeyCode::Char('m') => self.toggle_speakers(),
-            KeyCode::Char(' ') | KeyCode::Enter => {
-                if self.stream_focus == StreamControl::Speakers {
-                    self.toggle_speakers();
-                } else if self.stream_focus == StreamControl::Sink {
-                    self.cycle_sink(1);
-                }
-            }
+            KeyCode::Char(' ') | KeyCode::Enter => match self.stream_focus {
+                StreamItem::Gain => {}
+                StreamItem::Sink => self.cycle_sink(1),
+                StreamItem::Speakers => self.toggle_speakers(),
+                StreamItem::ResetClip => self.reset_clips(),
+            },
             KeyCode::Char('s') => self.cycle_sink(1),
             KeyCode::Char('r') => {
                 let _ = self.command_sender.send(AudioCommand::RefreshSinks);
             }
-            KeyCode::Char('c') => {
-                self.clip_l_time = None;
-                self.clip_r_time = None;
-            }
+            KeyCode::Char('c') => self.reset_clips(),
             _ => {}
         }
     }
 
     fn handle_crate_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if ctrl {
-                    self.crate_state.move_selected_up();
-                } else {
-                    self.crate_state.select_prev();
-                    if let Some(eff) = self.crate_state.request_slices_if_needed() {
-                        self.worker.send(eff);
+        if key.code == KeyCode::Char('w') {
+            self.active_modal = ActiveModal::ExportCrate;
+            return;
+        }
+
+        match self.crate_state.active_pane {
+            CratePane::Browser => match key.code {
+                KeyCode::Down | KeyCode::Char('j') => self.crate_state.browser.move_down(),
+                KeyCode::Up | KeyCode::Char('k') => self.crate_state.browser.move_up(),
+                KeyCode::Left | KeyCode::Char('h') | KeyCode::Backspace => {
+                    self.crate_state.browser.go_parent();
+                }
+                KeyCode::Char('.') => self.crate_state.browser.toggle_hidden(),
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
+                    if let Some(file_path) = self.crate_state.browser.enter_selected() {
+                        self.worker.send(UiEffect::IngestAudioPaths {
+                            paths: vec![file_path],
+                            max_name_len: self.crate_state.options.max_name_len,
+                        });
                     }
                 }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if ctrl {
-                    self.crate_state.move_selected_down();
-                } else {
-                    self.crate_state.select_next();
-                    if let Some(eff) = self.crate_state.request_slices_if_needed() {
-                        self.worker.send(eff);
+                KeyCode::Char('a') => {
+                    if let Some(entry) = self.crate_state.browser.selected_entry() {
+                        self.worker.send(UiEffect::IngestAudioPaths {
+                            paths: vec![entry.path.clone()],
+                            max_name_len: self.crate_state.options.max_name_len,
+                        });
                     }
                 }
-            }
-            KeyCode::Char(' ') => {
-                if self.preview_player.is_playing() {
-                    self.preview_player.stop();
-                } else if let Some(sample) = self.crate_state.selected_sample() {
-                    self.worker.send(UiEffect::DecodeAndAudition {
-                        path: sample.source_path.clone(),
-                        seek_ratio: None,
-                    });
+                KeyCode::Char(' ') => {
+                    if self.preview_player.is_playing() {
+                        self.preview_player.stop();
+                    } else if let Some(entry) = self.crate_state.browser.selected_entry()
+                        && !entry.is_dir
+                    {
+                        self.worker.send(UiEffect::DecodeAndAudition {
+                            path: entry.path.clone(),
+                            seek_ratio: None,
+                        });
+                    }
+                }
+                _ => {}
+            },
+            CratePane::Staged => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if ctrl {
+                            self.crate_state.move_selected_up();
+                        } else {
+                            self.crate_state.select_prev();
+                            if let Some(eff) = self.crate_state.request_slices_if_needed() {
+                                self.worker.send(eff);
+                            }
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if ctrl {
+                            self.crate_state.move_selected_down();
+                        } else {
+                            self.crate_state.select_next();
+                            if let Some(eff) = self.crate_state.request_slices_if_needed() {
+                                self.worker.send(eff);
+                            }
+                        }
+                    }
+                    KeyCode::Left => {
+                        self.crate_state.active_pane = CratePane::Browser;
+                    }
+                    KeyCode::Char(' ') => {
+                        if self.preview_player.is_playing() {
+                            self.preview_player.stop();
+                        } else if let Some(sample) = self.crate_state.selected_sample() {
+                            self.worker.send(UiEffect::DecodeAndAudition {
+                                path: sample.source_path.clone(),
+                                seek_ratio: None,
+                            });
+                        }
+                    }
+                    KeyCode::Delete | KeyCode::Backspace | KeyCode::Char('x') => {
+                        self.crate_state.remove_selected(&self.preview_player);
+                        if let Some(eff) = self.crate_state.request_slices_if_needed() {
+                            self.worker.send(eff);
+                        }
+                    }
+                    KeyCode::Esc => {
+                        if !self.crate_state.search_filter.is_empty() {
+                            self.crate_state.search_filter.clear();
+                        }
+                    }
+                    KeyCode::Char('/') => {
+                        self.crate_state.input_mode = CrateInputMode::EditingFilter;
+                    }
+                    KeyCode::Char('C') => {
+                        if !self.crate_state.staged_samples.is_empty() {
+                            self.active_modal = ActiveModal::ConfirmClearCrate;
+                        }
+                    }
+                    KeyCode::Char('h') => {
+                        self.crate_state.auto_chop_enabled = !self.crate_state.auto_chop_enabled;
+                        if let Some(eff) = self.crate_state.request_slices_if_needed() {
+                            self.worker.send(eff);
+                        }
+                    }
+                    KeyCode::Char('[') => {
+                        self.crate_state.cycle_chop_slice_count(false);
+                        if let Some(eff) = self.crate_state.request_slices_if_needed() {
+                            self.worker.send(eff);
+                        }
+                    }
+                    KeyCode::Char(']') => {
+                        self.crate_state.cycle_chop_slice_count(true);
+                        if let Some(eff) = self.crate_state.request_slices_if_needed() {
+                            self.worker.send(eff);
+                        }
+                    }
+                    KeyCode::Char('g') => {
+                        self.crate_state.chop_even_grid = !self.crate_state.chop_even_grid;
+                        if let Some(eff) = self.crate_state.request_slices_if_needed() {
+                            self.worker.send(eff);
+                        }
+                    }
+                    KeyCode::Char('-') => {
+                        self.crate_state.adjust_chop_sensitivity(-0.05);
+                        if let Some(eff) = self.crate_state.request_slices_if_needed() {
+                            self.worker.send(eff);
+                        }
+                    }
+                    KeyCode::Char('+') | KeyCode::Char('=') => {
+                        self.crate_state.adjust_chop_sensitivity(0.05);
+                        if let Some(eff) = self.crate_state.request_slices_if_needed() {
+                            self.worker.send(eff);
+                        }
+                    }
+                    KeyCode::Char('X') => {
+                        if let Some(eff) = self.crate_state.build_chop_export_effect() {
+                            self.worker.send(eff);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            KeyCode::Delete | KeyCode::Backspace => {
-                self.crate_state.remove_selected(&self.preview_player);
-                if let Some(eff) = self.crate_state.request_slices_if_needed() {
-                    self.worker.send(eff);
-                }
-            }
-            KeyCode::Esc => {
-                if !self.crate_state.search_filter.is_empty() {
-                    self.crate_state.search_filter.clear();
-                }
-            }
-            KeyCode::Char('/') => {
-                self.crate_state.input_mode = CrateInputMode::EditingFilter;
-            }
-            KeyCode::Char('e') => {
-                self.crate_state.input_mode = CrateInputMode::EditingKitName;
-            }
-            KeyCode::Char('a') => {
-                self.worker.send(UiEffect::PickAudioFiles {
-                    max_name_len: self.crate_state.options.max_name_len,
-                });
-            }
-            KeyCode::Char('A') => {
-                self.worker.send(UiEffect::PickAudioFolder {
-                    max_name_len: self.crate_state.options.max_name_len,
-                });
-            }
-            KeyCode::Char('C') => {
-                if !self.crate_state.staged_samples.is_empty() {
-                    self.active_modal = ActiveModal::ConfirmClearCrate;
-                }
-            }
-            KeyCode::Char('h') => {
-                self.crate_state.auto_chop_enabled = !self.crate_state.auto_chop_enabled;
-                if let Some(eff) = self.crate_state.request_slices_if_needed() {
-                    self.worker.send(eff);
-                }
-            }
-            KeyCode::Char('[') => {
-                self.crate_state.cycle_chop_slice_count(false);
-                if let Some(eff) = self.crate_state.request_slices_if_needed() {
-                    self.worker.send(eff);
-                }
-            }
-            KeyCode::Char(']') => {
-                self.crate_state.cycle_chop_slice_count(true);
-                if let Some(eff) = self.crate_state.request_slices_if_needed() {
-                    self.worker.send(eff);
-                }
-            }
-            KeyCode::Char('g') => {
-                self.crate_state.chop_even_grid = !self.crate_state.chop_even_grid;
-                if let Some(eff) = self.crate_state.request_slices_if_needed() {
-                    self.worker.send(eff);
-                }
-            }
-            KeyCode::Char('-') => {
-                self.crate_state.adjust_chop_sensitivity(-0.05);
-                if let Some(eff) = self.crate_state.request_slices_if_needed() {
-                    self.worker.send(eff);
-                }
-            }
-            KeyCode::Char('+') | KeyCode::Char('=') => {
-                self.crate_state.adjust_chop_sensitivity(0.05);
-                if let Some(eff) = self.crate_state.request_slices_if_needed() {
-                    self.worker.send(eff);
-                }
-            }
-            KeyCode::Char('X') => {
-                if let Some(eff) = self.crate_state.build_chop_export_effect() {
-                    self.worker.send(eff);
-                }
-            }
-            KeyCode::Char('n') => {
-                self.crate_state.options.normalize_peak = !self.crate_state.options.normalize_peak;
-            }
-            KeyCode::Char('t') => {
-                self.crate_state.options.trim_start_silence =
-                    !self.crate_state.options.trim_start_silence;
-            }
-            KeyCode::Char('f') => {
-                self.crate_state.options.micro_fades = !self.crate_state.options.micro_fades;
-            }
-            KeyCode::Char('d') => {
-                self.crate_state.options.tpdf_dither = !self.crate_state.options.tpdf_dither;
-            }
-            KeyCode::Char('p') => {
-                self.crate_state.options.pad_numbered = !self.crate_state.options.pad_numbered;
-            }
-            KeyCode::Char('w') | KeyCode::Enter => self.crate_state.execute_export(),
-            _ => {}
         }
     }
 
     fn handle_screen_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.screen_state.selected_param = self.screen_state.selected_param.next();
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.screen_state.selected_param = self.screen_state.selected_param.prev();
+            }
+            KeyCode::Left | KeyCode::Char('h') => self.adjust_oled_param(false),
+            KeyCode::Right | KeyCode::Char('l') => self.adjust_oled_param(true),
+            KeyCode::Enter => self.activate_oled_param(),
             KeyCode::Char(' ') => {
                 self.screen_state.is_playing = !self.screen_state.is_playing;
             }
-            KeyCode::Left => self.screen_state.step_back(),
-            KeyCode::Right => self.screen_state.step_forward(),
-            KeyCode::Char('[') => self.screen_state.cycle_fps_down(),
-            KeyCode::Char(']') => self.screen_state.cycle_fps_up(),
-            KeyCode::Char('t') => {
-                self.screen_state.amber_preview = !self.screen_state.amber_preview;
-            }
-            KeyCode::Char('o') => self.worker.send(UiEffect::PickOledImage),
+            KeyCode::Char('o') => self.open_file_picker(PickerPurpose::OledImage),
             KeyCode::Char('p') => self.worker.send(UiEffect::PasteOledClipboard),
-            KeyCode::Char('d') => self.screen_state.cycle_preset(),
-            KeyCode::Char('m') => self.screen_state.cycle_dither_mode(),
-            KeyCode::Char('-') => self.screen_state.adjust_threshold(-4),
-            KeyCode::Char('+') | KeyCode::Char('=') => self.screen_state.adjust_threshold(4),
-            KeyCode::Char(',') => self.screen_state.adjust_contrast(-0.05),
-            KeyCode::Char('.') => self.screen_state.adjust_contrast(0.05),
-            KeyCode::Char('i') => {
-                self.screen_state.adjustments.invert = !self.screen_state.adjustments.invert;
-                self.screen_state.redither_all();
-            }
             KeyCode::Char('0') => {
                 self.screen_state.adjustments = Default::default();
                 self.screen_state.redither_all();
             }
-            KeyCode::Char('s') => self.screen_state.step_project_slot(1),
-            KeyCode::Char('S') => self.screen_state.step_project_slot(-1),
-            KeyCode::Char('k') => self.screen_state.cycle_export_target(),
-            KeyCode::Char('w') | KeyCode::Enter => {
+            KeyCode::Char('w') => {
                 if let Some(eff) = self
                     .screen_state
                     .build_sd_sync_effect(self.crate_state.detected_sd.as_ref())
@@ -1381,14 +1687,83 @@ impl Sp404TuiApp {
                     self.worker.send(eff);
                 }
             }
-            KeyCode::Char('f') => {
-                let eff = self.screen_state.build_folder_export_effect();
-                self.worker.send(eff);
-            }
             KeyCode::Char('g') => {
                 self.active_modal = ActiveModal::HardwareGuide;
             }
             _ => {}
+        }
+    }
+
+    fn adjust_oled_param(&mut self, forward: bool) {
+        match self.screen_state.selected_param {
+            OledParam::Source => self.screen_state.cycle_preset(forward),
+            OledParam::Playback => {
+                if forward {
+                    self.screen_state.step_forward();
+                } else {
+                    self.screen_state.step_back();
+                }
+            }
+            OledParam::Fps => {
+                if forward {
+                    self.screen_state.cycle_fps_up();
+                } else {
+                    self.screen_state.cycle_fps_down();
+                }
+            }
+            OledParam::Tint => {
+                self.screen_state.amber_preview = !self.screen_state.amber_preview;
+            }
+            OledParam::DitherMode => self.screen_state.cycle_dither_mode(forward),
+            OledParam::Threshold => {
+                self.screen_state
+                    .adjust_threshold(if forward { 4 } else { -4 });
+            }
+            OledParam::Contrast => {
+                self.screen_state
+                    .adjust_contrast(if forward { 0.05 } else { -0.05 });
+            }
+            OledParam::Invert => {
+                self.screen_state.adjustments.invert = !self.screen_state.adjustments.invert;
+                self.screen_state.redither_all();
+            }
+            OledParam::ProjectSlot => {
+                self.screen_state
+                    .step_project_slot(if forward { 1 } else { -1 });
+            }
+            OledParam::ExportPack => self.screen_state.cycle_export_target(forward),
+            OledParam::SyncToSd | OledParam::ExportFolder => {}
+        }
+    }
+
+    fn activate_oled_param(&mut self) {
+        match self.screen_state.selected_param {
+            OledParam::Source => self.open_file_picker(PickerPurpose::OledImage),
+            OledParam::Playback => {
+                self.screen_state.is_playing = !self.screen_state.is_playing;
+            }
+            OledParam::Tint => {
+                self.screen_state.amber_preview = !self.screen_state.amber_preview;
+            }
+            OledParam::Invert => {
+                self.screen_state.adjustments.invert = !self.screen_state.adjustments.invert;
+                self.screen_state.redither_all();
+            }
+            OledParam::SyncToSd => {
+                if let Some(eff) = self
+                    .screen_state
+                    .build_sd_sync_effect(self.crate_state.detected_sd.as_ref())
+                {
+                    self.worker.send(eff);
+                }
+            }
+            OledParam::ExportFolder => self.open_file_picker(PickerPurpose::OledExportDir),
+            OledParam::Fps
+            | OledParam::DitherMode
+            | OledParam::Threshold
+            | OledParam::Contrast
+            | OledParam::ProjectSlot
+            | OledParam::ExportPack => self.adjust_oled_param(true),
         }
     }
 
@@ -1417,7 +1792,17 @@ impl Sp404TuiApp {
                     let ratio = f32::from(col - rect.x) / f32::from(rect.width.saturating_sub(1));
                     self.volume_percent = (ratio * 150.0).clamp(0.0, 150.0);
                     self.state.set_monitor_gain(self.volume_percent / 100.0);
-                    self.stream_focus = StreamControl::Gain;
+                    self.stream_focus = StreamItem::Gain;
+                    return;
+                }
+
+                if self.current_tab == AppTab::SampleCrate
+                    && let Some(rect) = self.hit_areas.browser_list
+                    && rect_contains(rect, col, row)
+                {
+                    self.crate_state.active_pane = CratePane::Browser;
+                    let idx = self.crate_browser_list_state.offset() + usize::from(row - rect.y);
+                    self.crate_state.browser.select_by_index(idx);
                     return;
                 }
 
@@ -1425,6 +1810,7 @@ impl Sp404TuiApp {
                     && let Some(rect) = self.hit_areas.sample_table
                     && rect_contains(rect, col, row)
                 {
+                    self.crate_state.active_pane = CratePane::Staged;
                     let visible = self.crate_state.filtered_indices();
                     let clicked_row = self.crate_table_state.offset() + usize::from(row - rect.y);
                     if let Some(&orig_idx) = visible.get(clicked_row) {
@@ -1460,14 +1846,20 @@ impl Sp404TuiApp {
             }
             MouseEventKind::ScrollUp => {
                 if self.current_tab == AppTab::SampleCrate {
-                    self.crate_state.select_prev();
+                    match self.crate_state.active_pane {
+                        CratePane::Browser => self.crate_state.browser.move_up(),
+                        CratePane::Staged => self.crate_state.select_prev(),
+                    }
                 } else if self.current_tab == AppTab::StreamHud {
                     self.adjust_gain(5.0);
                 }
             }
             MouseEventKind::ScrollDown => {
                 if self.current_tab == AppTab::SampleCrate {
-                    self.crate_state.select_next();
+                    match self.crate_state.active_pane {
+                        CratePane::Browser => self.crate_state.browser.move_down(),
+                        CratePane::Staged => self.crate_state.select_next(),
+                    }
                 } else if self.current_tab == AppTab::StreamHud {
                     self.adjust_gain(-5.0);
                 }
@@ -1477,8 +1869,6 @@ impl Sp404TuiApp {
     }
 
     fn handle_paste(&mut self, text: &str) {
-        // Ignore raw multiline drops inside text input unless they resolve to files;
-        // if typing into filter/kit input and pasted text has no valid files, append sanitized single-line text.
         let paths = parse_pasted_paths(text);
         if paths.is_empty() {
             if self.current_tab == AppTab::SampleCrate
@@ -1537,6 +1927,11 @@ impl Sp404TuiApp {
     fn adjust_gain(&mut self, delta: f32) {
         self.volume_percent = (self.volume_percent + delta).clamp(0.0, 150.0);
         self.state.set_monitor_gain(self.volume_percent / 100.0);
+    }
+
+    fn reset_clips(&mut self) {
+        self.clip_l_time = None;
+        self.clip_r_time = None;
     }
 
     fn toggle_speakers(&self) {
@@ -1650,12 +2045,11 @@ mod tests {
 
     #[test]
     fn test_crate_selection_stable_after_delete_and_filter() {
-        let mut crate_state = CrateState::default();
+        let mut crate_state = CrateState::with_start_dir(std::env::temp_dir());
         crate_state.push_staged_sample(dummy_sample("kick_01"), None);
         crate_state.push_staged_sample(dummy_sample("snare_02"), None);
         crate_state.push_staged_sample(dummy_sample("kick_03"), None);
 
-        // Select middle sample ("snare_02") and reorder it up: identity must stay "snare_02"
         crate_state.select_next();
         assert_eq!(
             crate_state.selected_sample().map(|s| s.clean_name.as_str()),
@@ -1668,7 +2062,6 @@ mod tests {
             Some("snare_02")
         );
 
-        // Select "kick_01" (index 1) and remove it via dummy preview player: advances to "kick_03"
         let rb = ringbuf::HeapRb::<f32>::new(64);
         let (prod, _cons) = rb.split();
         let preview = PreviewPlayer::new(prod);
@@ -1686,7 +2079,7 @@ mod tests {
 
     #[test]
     fn test_stale_slice_result_discarded_by_request_id() {
-        let mut crate_state = CrateState::default();
+        let mut crate_state = CrateState::with_start_dir(std::env::temp_dir());
         let s1 = dummy_sample("loop_a");
         let s2 = dummy_sample("loop_b");
         let p1 = s1.source_path.clone();
@@ -1702,7 +2095,6 @@ mod tests {
             panic!("expected ComputeSlices effect");
         };
 
-        // Move selection to loop_b and request new slices
         crate_state.select_next();
         let Some(UiEffect::ComputeSlices {
             request_id: req2, ..
@@ -1712,11 +2104,9 @@ mod tests {
         };
         assert_ne!(req1, req2);
 
-        // Stale result from req1 / p1 must be discarded
         assert!(!crate_state.apply_slices_result(req1, p1, vec![0, 100], vec![0.0, 0.5]));
         assert!(crate_state.slices_loading);
 
-        // Fresh result from req2 / p2 must apply cleanly
         assert!(crate_state.apply_slices_result(req2, p2.clone(), vec![0, 200], vec![0.0, 0.5]));
         assert!(!crate_state.slices_loading);
         assert_eq!(crate_state.cached_slice_path.as_ref(), Some(&p2));
@@ -1726,34 +2116,43 @@ mod tests {
     fn test_modal_captures_input_and_restores_focus() {
         let mut app = Sp404TuiApp::new_for_test();
         app.current_tab = AppTab::SampleCrate;
+        app.crate_state.active_pane = CratePane::Staged;
         app.crate_state
             .push_staged_sample(dummy_sample("hat_01"), None);
 
-        // Press 'C' -> opens ConfirmClearCrate modal instead of immediately wiping
         app.handle_key(KeyEvent::from(KeyCode::Char('C')));
         assert_eq!(app.active_modal, ActiveModal::ConfirmClearCrate);
 
-        // Global shortcuts ('1', 'q') must be blocked while modal is active
         app.handle_key(KeyEvent::from(KeyCode::Char('1')));
         app.handle_key(KeyEvent::from(KeyCode::Char('q')));
         assert_eq!(app.current_tab, AppTab::SampleCrate);
         assert!(!app.should_quit);
         assert_eq!(app.crate_state.staged_samples.len(), 1);
 
-        // Esc closes modal without clearing and restores SampleCrate focus
         app.handle_key(KeyEvent::from(KeyCode::Esc));
         assert_eq!(app.active_modal, ActiveModal::None);
         assert_eq!(app.current_tab, AppTab::SampleCrate);
+        assert_eq!(app.crate_state.active_pane, CratePane::Staged);
         assert_eq!(app.crate_state.staged_samples.len(), 1);
     }
 
     #[test]
-    fn test_render_all_tabs_at_80x24_112x30_and_40x14() {
+    fn test_render_all_tabs_across_scaling_matrix() {
         let mut app = Sp404TuiApp::new_for_test();
         app.crate_state
             .push_staged_sample(dummy_sample("kick_01"), None);
 
-        for (w, h) in [(112, 30), (80, 24), (40, 14), (0, 0)] {
+        let geometries = [
+            (160, 45), // ultrawide
+            (112, 30), // standard floating
+            (80, 24),  // classic terminal
+            (120, 13), // short-wide horizontal split
+            (55, 40),  // tall-narrow vertical split
+            (40, 12),  // tiny compact pane
+            (0, 0),    // transient zero resize
+        ];
+
+        for (w, h) in geometries {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             for tab in [AppTab::StreamHud, AppTab::SampleCrate, AppTab::OledStudio] {
                 app.current_tab = tab;
@@ -1762,20 +2161,31 @@ mod tests {
                     .draw(|f| app.draw(f, -12.0, -14.0, false, false))
                     .unwrap();
             }
+
+            // Test every modal across every geometry
             for modal in [
                 ActiveModal::Help,
                 ActiveModal::HardwareGuide,
                 ActiveModal::ConfirmClearCrate,
                 ActiveModal::EventLog,
+                ActiveModal::ExportCrate,
             ] {
                 app.active_modal = modal;
                 terminal
                     .draw(|f| app.draw(f, -12.0, -14.0, false, false))
                     .unwrap();
             }
+
+            // Test native FilePicker modal across every geometry
+            app.open_file_picker(PickerPurpose::OledImage);
+            terminal
+                .draw(|f| app.draw(f, -12.0, -14.0, false, false))
+                .unwrap();
+            app.modal_browser = None;
+            app.active_modal = ActiveModal::None;
         }
 
-        // Verify expected text renders cleanly on 112x30 OLED tab
+        // Verify expected text on standard 112x30 OLED view
         app.current_tab = AppTab::OledStudio;
         app.active_modal = ActiveModal::None;
         let mut terminal = Terminal::new(TestBackend::new(112, 30)).unwrap();
@@ -1790,6 +2200,6 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(buffer_text.contains("OLED 128×64"));
-        assert!(buffer_text.contains("SP-404MKII"));
+        assert!(buffer_text.contains("CONTROLS"));
     }
 }

@@ -1,8 +1,8 @@
-//! Authentic `128 × 64` SP-404MKII Monochrome OLED Display Simulator Widget.
+//! Aspect-preserving `128 × 64` SP-404MKII Monochrome OLED Display Simulator Widget.
 //!
-//! Maps each `128 × 64` 1-bit pixel matrix deterministically onto a `64 × 16`
-//! Unicode Braille (`U+2800`) grid (`2 × 4` dots per terminal cell) inside a
-//! recessed bezel, with nearest-neighbor scaling on compact terminals.
+//! Maps each `128 × 64` 1-bit pixel matrix onto a `64 × 16` Unicode Braille (`U+2800`)
+//! canvas (`4:1` cell count = `2:1` visual hardware aspect ratio), scaling proportionally
+//! down on smaller terminal panes with an embedded bottom bezel transport scrubber.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Rect};
@@ -65,13 +65,51 @@ fn sample_braille_cell_scaled(
     char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ')
 }
 
+fn format_bezel_scrubber(
+    frame_index: usize,
+    total_frames: usize,
+    fps: u32,
+    is_playing: bool,
+    max_width: usize,
+) -> String {
+    let icon = if is_playing { "▶" } else { "⏸" };
+    let total = total_frames.max(1);
+    let norm = if total > 1 {
+        frame_index as f32 / (total - 1) as f32
+    } else {
+        0.0
+    };
+    if max_width >= 26 {
+        let bar_w = (max_width.saturating_sub(18)).min(14);
+        let pos = ((norm * (bar_w.saturating_sub(1)) as f32).round() as usize)
+            .min(bar_w.saturating_sub(1));
+        let mut bar = String::with_capacity(bar_w);
+        for i in 0..bar_w {
+            if i == pos {
+                bar.push('●');
+            } else if i < pos {
+                bar.push('━');
+            } else {
+                bar.push('─');
+            }
+        }
+        format!(
+            " {icon} {bar} {:02}/{:02} · {fps}fps ",
+            frame_index + 1,
+            total
+        )
+    } else {
+        format!(" {icon} {:02}/{:02} ", frame_index + 1, total)
+    }
+}
+
 pub struct OledDisplayWidget<'a> {
     frame: &'a MonoFrame,
     amber_tint: bool,
     frame_index: usize,
     total_frames: usize,
+    fps: u32,
     is_playing: bool,
-    focused: bool,
     theme: &'a Theme,
 }
 
@@ -81,8 +119,6 @@ impl<'a> OledDisplayWidget<'a> {
         amber_tint: bool,
         frame_index: usize,
         total_frames: usize,
-        is_playing: bool,
-        focused: bool,
         theme: &'a Theme,
     ) -> Self {
         Self {
@@ -90,58 +126,54 @@ impl<'a> OledDisplayWidget<'a> {
             amber_tint,
             frame_index,
             total_frames,
-            is_playing,
-            focused,
+            fps: 8,
+            is_playing: false,
             theme,
         }
+    }
+
+    pub const fn playback(mut self, fps: u32, is_playing: bool) -> Self {
+        self.fps = fps;
+        self.is_playing = is_playing;
+        self
     }
 }
 
 impl Widget for OledDisplayWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        if area.width < 4 || area.height < 3 {
+        if area.width < 6 || area.height < 4 {
             return;
         }
 
-        let (play_text, play_color) = if self.is_playing {
-            (" ▶ PLAY ", self.theme.ok)
+        let play_color = if self.is_playing {
+            self.theme.ok
         } else {
-            (" ⏸ PAUSE ", self.theme.warn)
+            self.theme.warn
         };
 
-        let (border_type, border_color, left_title) = if self.focused {
-            (
-                BorderType::Thick,
-                self.theme.border_focus,
-                " ▸ OLED 128×64 • 1-BIT BMP ",
-            )
-        } else {
-            (
-                BorderType::Rounded,
-                self.theme.border,
-                " OLED 128×64 • 1-BIT BMP ",
-            )
-        };
+        let scrubber = format_bezel_scrubber(
+            self.frame_index,
+            self.total_frames,
+            self.fps,
+            self.is_playing,
+            area.width.saturating_sub(4) as usize,
+        );
 
         let bezel = Block::default()
             .borders(Borders::ALL)
-            .border_type(border_type)
-            .border_style(Style::default().fg(border_color))
-            .style(Style::default().bg(self.theme.well))
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border))
+            .style(Style::default().bg(self.theme.bg))
             .title(
                 Title::from(Span::styled(
-                    left_title,
-                    Style::default().fg(self.theme.fg_muted),
+                    " OLED 128×64 ",
+                    Style::default().fg(self.theme.accent),
                 ))
                 .alignment(Alignment::Left),
             )
             .title(
                 Title::from(Span::styled(
-                    format!(
-                        " FRAME {:02}/{:02} ",
-                        self.frame_index + 1,
-                        self.total_frames
-                    ),
+                    format!(" {:02}/{:02} ", self.frame_index + 1, self.total_frames),
                     Style::default()
                         .fg(self.theme.accent_alt)
                         .add_modifier(Modifier::BOLD),
@@ -150,21 +182,24 @@ impl Widget for OledDisplayWidget<'_> {
             )
             .title_bottom(
                 Line::from(Span::styled(
-                    play_text,
+                    scrubber,
                     Style::default().fg(play_color).add_modifier(Modifier::BOLD),
                 ))
-                .alignment(Alignment::Right),
+                .alignment(Alignment::Center),
             );
 
         let inner = bezel.inner(area);
         bezel.render(area, buf);
 
-        if inner.width == 0 || inner.height == 0 {
+        if inner.width < 4 || inner.height == 0 {
             return;
         }
 
-        let cols = (inner.width as usize).min(OLED_BRAILLE_COLS);
-        let rows = (inner.height as usize).min(OLED_BRAILLE_ROWS);
+        // True aspect-preserving scaling (4:1 Braille cell ratio = 2:1 visual OLED aspect)
+        let max_cols = (inner.width as usize).min(OLED_BRAILLE_COLS);
+        let max_rows = (inner.height as usize).min(OLED_BRAILLE_ROWS);
+        let rows = max_rows.min((max_cols / 4).max(1)).max(1);
+        let cols = (rows * 4).min(max_cols).max(1);
 
         let offset_x = inner.x + ((inner.width as usize - cols) / 2) as u16;
         let offset_y = inner.y + ((inner.height as usize - rows) / 2) as u16;

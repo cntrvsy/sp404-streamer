@@ -1,5 +1,5 @@
-//! Background worker and SD poller executing all blocking I/O, dialogs,
-//! audio decoding, slicing, and BMP exports off the TUI render/input thread.
+//! Background worker and SD poller executing all blocking I/O, audio decoding,
+//! slicing, clipboard reads, and disk exports off the TUI render/input thread.
 
 use std::collections::HashMap;
 use std::fs;
@@ -44,13 +44,7 @@ pub enum UiEffect {
         mount: PathBuf,
         dev: Option<String>,
     },
-    BrowseSdFolder,
-    PickAudioFiles {
-        max_name_len: usize,
-    },
-    PickAudioFolder {
-        max_name_len: usize,
-    },
+    SelectSdFolder(PathBuf),
     IngestAudioPaths {
         paths: Vec<PathBuf>,
         max_name_len: usize,
@@ -75,7 +69,6 @@ pub enum UiEffect {
         sensitivity: f32,
         options: ConformOptions,
     },
-    PickOledImage,
     LoadOledFile(PathBuf),
     PasteOledClipboard,
     SyncOledToSd {
@@ -84,8 +77,9 @@ pub enum UiEffect {
         target: OledExportTarget,
         project_name: String,
     },
-    ExportOledToFolder {
+    ExportOledToDir {
         frames: Vec<MonoFrame>,
+        dir: PathBuf,
         target: OledExportTarget,
     },
 }
@@ -236,39 +230,13 @@ fn handle_effect(
                 });
             }
         },
-        UiEffect::BrowseSdFolder => {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Select Mounted SD Card or Export Folder")
-                .pick_folder()
-            {
-                let import_path = resolve_import_path(&path);
-                let info = build_sd_info(&path, &import_path, None);
-                let _ = event_tx.send(WorkerEvent::SdFolderSelected(
-                    info,
-                    format!("Target folder set: {}", path.display()),
-                ));
-            }
-        }
-        UiEffect::PickAudioFiles { max_name_len } => {
-            let dialog = rfd::FileDialog::new()
-                .set_title("Select Audio Samples (Hold Ctrl or Shift to select multiple)")
-                .add_filter(
-                    "Audio Files (*.wav, *.mp3, *.flac, *.aiff, *.ogg, *.opus)",
-                    &[
-                        "wav", "mp3", "flac", "aif", "aiff", "ogg", "opus", "m4a", "aac",
-                    ],
-                )
-                .add_filter("All Files (*.*)", &["*"]);
-            if let Some(files) = dialog.pick_files() {
-                ingest_audio_paths_worker(&files, max_name_len, event_tx);
-            }
-        }
-        UiEffect::PickAudioFolder { max_name_len } => {
-            let dialog = rfd::FileDialog::new()
-                .set_title("Select Sample Pack Folder (Recursively imports all audio)");
-            if let Some(folder) = dialog.pick_folder() {
-                ingest_audio_paths_worker(&[folder], max_name_len, event_tx);
-            }
+        UiEffect::SelectSdFolder(path) => {
+            let import_path = resolve_import_path(&path);
+            let info = build_sd_info(&path, &import_path, None);
+            let _ = event_tx.send(WorkerEvent::SdFolderSelected(
+                info,
+                format!("SD target folder set: {}", path.display()),
+            ));
         }
         UiEffect::IngestAudioPaths {
             paths,
@@ -351,18 +319,6 @@ fn handle_effect(
                 }
             }
         }
-        UiEffect::PickOledImage => {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Load Image or Animated GIF for SP-404MKII OLED")
-                .add_filter(
-                    "Animations & Images",
-                    &["gif", "png", "jpg", "jpeg", "webp", "bmp"],
-                )
-                .pick_file()
-            {
-                load_oled_path_worker(&path, event_tx);
-            }
-        }
         UiEffect::LoadOledFile(path) => {
             load_oled_path_worker(&path, event_tx);
         }
@@ -377,11 +333,7 @@ fn handle_effect(
         } => match export_oled_pack_to_dir(&frames, &picture_dir, target) {
             Ok(files) => {
                 let _ = event_tx.send(WorkerEvent::OledSyncFinished {
-                    message: format!(
-                        "Synced {} BMPs to {}/PICTURE/ (Re-import project on SP-404)",
-                        files.len(),
-                        project_name
-                    ),
+                    message: format!("Synced {} BMPs to {project_name}/PICTURE/", files.len()),
                     is_err: false,
                     show_guide: true,
                 });
@@ -394,33 +346,26 @@ fn handle_effect(
                 });
             }
         },
-        UiEffect::ExportOledToFolder { frames, target } => {
-            if let Some(folder) = rfd::FileDialog::new()
-                .set_title("Export SP-404MKII 1-Bit BMP Pack to Folder")
-                .pick_folder()
-            {
-                match export_oled_pack_to_dir(&frames, &folder, target) {
-                    Ok(files) => {
-                        let _ = event_tx.send(WorkerEvent::OledSyncFinished {
-                            message: format!(
-                                "Exported {} BMPs to {}",
-                                files.len(),
-                                folder.display()
-                            ),
-                            is_err: false,
-                            show_guide: false,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = event_tx.send(WorkerEvent::OledSyncFinished {
-                            message: format!("Export error: {e}"),
-                            is_err: true,
-                            show_guide: false,
-                        });
-                    }
-                }
+        UiEffect::ExportOledToDir {
+            frames,
+            dir,
+            target,
+        } => match export_oled_pack_to_dir(&frames, &dir, target) {
+            Ok(files) => {
+                let _ = event_tx.send(WorkerEvent::OledSyncFinished {
+                    message: format!("Exported {} BMPs to {}", files.len(), dir.display()),
+                    is_err: false,
+                    show_guide: false,
+                });
             }
-        }
+            Err(e) => {
+                let _ = event_tx.send(WorkerEvent::OledSyncFinished {
+                    message: format!("Export error: {e}"),
+                    is_err: true,
+                    show_guide: false,
+                });
+            }
+        },
     }
 }
 

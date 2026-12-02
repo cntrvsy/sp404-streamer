@@ -1,4 +1,4 @@
-//! Capability-aware semantic TUI theme, monochrome fallbacks, and display sanitization.
+//! Capability-aware semantic TUI theme with transparent native backgrounds and text sanitization.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
@@ -22,14 +22,15 @@ pub enum ColorOverride {
 }
 
 /// Semantic TrueColor / Ansi256 / Monochrome theme tokens.
+///
+/// `TrueColor` and `Ansi256` intentionally use `Color::Reset` for container backgrounds
+/// and default foregrounds so the TUI inherits the user's native terminal theme & transparency.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub mode: ColorMode,
     pub bg: Color,
     pub surface: Color,
-    pub well: Color,
     pub border: Color,
-    pub border_subtle: Color,
     pub border_focus: Color,
     pub accent: Color,
     pub accent_alt: Color,
@@ -79,11 +80,9 @@ impl Theme {
     pub const fn roland_truecolor() -> Self {
         Self {
             mode: ColorMode::TrueColor,
-            bg: Color::Rgb(11, 12, 16),
-            surface: Color::Rgb(17, 18, 23),
-            well: Color::Rgb(9, 10, 13),
-            border: Color::Rgb(42, 46, 58),
-            border_subtle: Color::Rgb(28, 31, 40),
+            bg: Color::Reset,
+            surface: Color::Reset,
+            border: Color::Rgb(58, 63, 78),
             border_focus: Color::Rgb(255, 122, 0),
             accent: Color::Rgb(255, 122, 0),
             accent_alt: Color::Rgb(255, 179, 0),
@@ -91,23 +90,21 @@ impl Theme {
             ok: Color::Rgb(16, 185, 129),
             warn: Color::Rgb(255, 179, 0),
             err: Color::Rgb(239, 68, 68),
-            meter_off: Color::Rgb(30, 33, 42),
-            fg: Color::Rgb(240, 242, 245),
-            fg_secondary: Color::Rgb(156, 163, 175),
-            fg_muted: Color::Rgb(107, 114, 128),
+            meter_off: Color::Rgb(55, 60, 74),
+            fg: Color::Reset,
+            fg_secondary: Color::Rgb(168, 175, 188),
+            fg_muted: Color::Rgb(118, 125, 140),
             fg_on_accent: Color::Rgb(11, 12, 16),
-            row_highlight: Color::Rgb(26, 32, 46),
+            row_highlight: Color::Rgb(34, 39, 52),
         }
     }
 
     pub const fn ansi256() -> Self {
         Self {
             mode: ColorMode::Ansi256,
-            bg: Color::Indexed(233),
-            surface: Color::Indexed(234),
-            well: Color::Indexed(232),
-            border: Color::Indexed(238),
-            border_subtle: Color::Indexed(236),
+            bg: Color::Reset,
+            surface: Color::Reset,
+            border: Color::Indexed(240),
             border_focus: Color::Indexed(208),
             accent: Color::Indexed(208),
             accent_alt: Color::Indexed(214),
@@ -115,12 +112,12 @@ impl Theme {
             ok: Color::Indexed(42),
             warn: Color::Indexed(214),
             err: Color::Indexed(196),
-            meter_off: Color::Indexed(236),
-            fg: Color::Indexed(255),
+            meter_off: Color::Indexed(239),
+            fg: Color::Reset,
             fg_secondary: Color::Indexed(248),
-            fg_muted: Color::Indexed(243),
+            fg_muted: Color::Indexed(244),
             fg_on_accent: Color::Indexed(16),
-            row_highlight: Color::Indexed(236),
+            row_highlight: Color::Indexed(237),
         }
     }
 
@@ -129,9 +126,7 @@ impl Theme {
             mode: ColorMode::Monochrome,
             bg: Color::Reset,
             surface: Color::Reset,
-            well: Color::Reset,
             border: Color::Reset,
-            border_subtle: Color::Reset,
             border_focus: Color::Reset,
             accent: Color::Reset,
             accent_alt: Color::Reset,
@@ -148,18 +143,26 @@ impl Theme {
         }
     }
 
-    /// Renders a rack card frame using Heavy (`┏━┓`) border + `▸ ` title prefix when focused,
-    /// and Rounded (`╭─╮`) border when inactive — readable even in monochrome mode.
-    pub fn rack_block<'a>(&self, title: &str, focused: bool) -> Block<'a> {
-        let (border_type, border_color, formatted_title) = if focused {
-            (BorderType::Thick, self.border_focus, format!(" ▸ {title} "))
+    /// Renders a native pane frame using Heavy (`┏━┓`) border + `▸ ` prefix when focused
+    /// and Rounded (`╭─╮`) border when inactive, inheriting terminal transparency.
+    pub fn pane_block<'a>(&self, title: &str, focused: bool) -> Block<'a> {
+        let (border_type, border_color, formatted_title, title_style) = if focused {
+            (
+                BorderType::Thick,
+                self.border_focus,
+                format!(" ▸ {title} "),
+                Style::default()
+                    .fg(self.accent)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else {
-            (BorderType::Rounded, self.border, format!(" {title} "))
+            (
+                BorderType::Rounded,
+                self.border,
+                format!(" {title} "),
+                Style::default().fg(self.fg_secondary),
+            )
         };
-        let mut title_style = Style::default().fg(self.accent);
-        if focused {
-            title_style = title_style.add_modifier(Modifier::BOLD);
-        }
 
         Block::default()
             .borders(Borders::ALL)
@@ -169,7 +172,27 @@ impl Theme {
             .title(Span::styled(formatted_title, title_style))
     }
 
-    /// High-contrast style for active tabs, selected items, or primary actions.
+    /// Modal dialog frame with solid surface background in color modes or plain reset in mono.
+    pub fn modal_block<'a>(&self, title: &str) -> Block<'a> {
+        let modal_bg = match self.mode {
+            ColorMode::Monochrome => Color::Reset,
+            ColorMode::Ansi256 => Color::Indexed(235),
+            ColorMode::TrueColor => Color::Rgb(17, 19, 25),
+        };
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(self.border_focus))
+            .style(Style::default().bg(modal_bg).fg(self.fg))
+            .title(Span::styled(
+                format!(" ▸ {title} "),
+                Style::default()
+                    .fg(self.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+    }
+
+    /// High-contrast style for active header tabs or primary confirmations.
     pub fn active_pill_style(&self) -> Style {
         if self.mode == ColorMode::Monochrome {
             Style::default()
@@ -183,10 +206,28 @@ impl Theme {
         }
     }
 
-    /// Keybinding highlight span (`[key]`).
+    /// Selection row style across lists, file browser, and tables.
+    pub fn selected_row_style(&self, focused: bool) -> Style {
+        if self.mode == ColorMode::Monochrome {
+            if focused {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default().add_modifier(Modifier::UNDERLINED)
+            }
+        } else if focused {
+            Style::default()
+                .bg(self.row_highlight)
+                .fg(self.accent_alt)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(self.row_highlight)
+        }
+    }
+
+    /// Keybinding hint label (`key` highlighted without bracket clutter).
     pub fn key_span<'a>(&self, key: &str) -> Span<'a> {
         Span::styled(
-            format!("[{key}]"),
+            key.to_string(),
             Style::default()
                 .fg(self.accent_alt)
                 .add_modifier(Modifier::BOLD),
@@ -195,7 +236,7 @@ impl Theme {
 
     /// Secondary description label span.
     pub fn label_span<'a>(&self, text: &'a str) -> Span<'a> {
-        Span::styled(text, Style::default().fg(self.fg_secondary))
+        Span::styled(text, Style::default().fg(self.fg_muted))
     }
 }
 
@@ -244,6 +285,10 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::REVERSED)
         );
+
+        let roland = Theme::roland_truecolor();
+        assert_eq!(roland.bg, Color::Reset);
+        assert_eq!(roland.surface, Color::Reset);
 
         let sanitized = sanitize_display("\x1b]0;pwn\x07kick\t01\n.wav\x1b[31m");
         assert_eq!(sanitized, "]0;pwnkick 01 .wav[31m");
