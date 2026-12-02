@@ -1,11 +1,12 @@
-//! Roland SP-404 styled stereo VU meter widget.
+//! Roland SP-404 styled stereo VU meter widget for Ratatui.
 //!
-//! Renders real-time audio levels and decaying peak-hold needles along a -60 dBFS to 0 dBFS track,
+//! Renders real-time audio levels and peak-hold needles along a -60 dBFS to 0 dBFS track,
 //! transitioning from green to Roland amber (-12 dB) to Roland red (-3 dB) with clip indicators.
 
-use eframe::egui::{
-    self, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
-};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::widgets::Widget;
 
 use crate::ui::theme::RolandTheme;
 
@@ -37,235 +38,164 @@ impl<'a> VuMeterWidget<'a> {
             (db + 60.0) / 60.0
         }
     }
+}
 
-    pub fn ui(self, ui: &mut Ui, width: f32, height: f32) -> Response {
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-        let painter = ui.painter_at(rect);
+impl Widget for VuMeterWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.height == 0 || area.width < 18 {
+            return;
+        }
 
-        let channel_badge_w = 22.0;
-        let spacing = 5.0;
-        let clip_badge_w = 32.0;
-        let readout_w = 52.0;
+        let y = area.y;
+        let x0 = area.x;
 
-        // 1. Channel Badge [ L ] / [ R ]
-        let chan_rect = Rect::from_min_size(rect.min, Vec2::new(channel_badge_w, rect.height()));
-        painter.rect_filled(chan_rect, CornerRadius::same(3), RolandTheme::PANEL_BG);
-        painter.rect_stroke(
-            chan_rect,
-            CornerRadius::same(3),
-            Stroke::new(1.0, RolandTheme::BORDER_COLOR),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            chan_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            self.channel_label,
-            egui::FontId::monospace(10.5),
-            RolandTheme::TEXT_PRIMARY,
+        // 1. Channel badge: [L] / [R] (3 cols) + space (1 col)
+        let badge = format!("[{}]", self.channel_label);
+        buf.set_string(
+            x0,
+            y,
+            &badge,
+            Style::default()
+                .fg(RolandTheme::TEXT_PRIMARY)
+                .bg(RolandTheme::WELL_BG)
+                .add_modifier(Modifier::BOLD),
         );
 
-        // 2. Meter Track
-        let track_start_x = rect.min.x + channel_badge_w + spacing;
-        let track_end_x = rect.max.x - (clip_badge_w + spacing + readout_w + spacing);
-        let track_rect = Rect::from_min_max(
-            Pos2::new(track_start_x, rect.min.y),
-            Pos2::new(track_end_x, rect.max.y),
-        );
+        // Right section: " CLIP " + dB readout -> 1(sp) + 4(CLIP) + 1(sp) + 8(readout) = 14 cols
+        // Left section: 3([L]) + 1(sp) = 4 cols => total fixed = 18 cols
+        let bar_start = x0 + 4;
+        let bar_w = area.width.saturating_sub(18) as usize;
 
-        // Recessed track well
-        painter.rect_filled(track_rect, CornerRadius::same(3), RolandTheme::METER_BG);
-        painter.rect_stroke(
-            track_rect,
-            CornerRadius::same(3),
-            Stroke::new(1.0, RolandTheme::BORDER_SUBTLE),
-            StrokeKind::Inside,
-        );
+        if bar_w > 0 {
+            let peak_norm = Self::db_to_norm(self.peak_hold_db);
+            let peak_idx = ((peak_norm * bar_w as f32).floor() as usize).min(bar_w - 1);
+            let show_peak = self.peak_hold_db > -59.5;
 
-        // Inner drawable area for segments
-        let inner_track = track_rect.shrink2(Vec2::new(2.5, 2.0));
-        let track_w = inner_track.width();
-
-        if track_w > 10.0 {
-            // Segment pitch: 2.8px bar + 1.2px gap = 4.0px pitch
-            let seg_pitch = 4.0;
-            let seg_width = 2.8;
-            let num_segments = (track_w / seg_pitch).floor() as usize;
-
-            for i in 0..num_segments {
-                let seg_norm = (i as f32 + 0.5) / (num_segments as f32);
+            for i in 0..bar_w {
+                let seg_norm = (i as f32 + 0.5) / (bar_w as f32);
                 let seg_db = -60.0 + seg_norm * 60.0;
-                let seg_x = inner_track.min.x + i as f32 * seg_pitch;
-                let seg_rect = Rect::from_min_size(
-                    Pos2::new(seg_x, inner_track.min.y),
-                    Vec2::new(seg_width, inner_track.height()),
-                );
+                let cx = bar_start + i as u16;
 
-                if seg_db <= self.level_db {
-                    let lit_color = if seg_db >= -3.0 {
+                let zone_color = if seg_db >= -3.0 {
+                    RolandTheme::METER_RED
+                } else if seg_db >= -12.0 {
+                    RolandTheme::METER_AMBER
+                } else {
+                    RolandTheme::METER_GREEN
+                };
+
+                if show_peak && i == peak_idx {
+                    let needle_color = if self.peak_hold_db >= -3.0 {
                         RolandTheme::METER_RED
-                    } else if seg_db >= -12.0 {
+                    } else if self.peak_hold_db >= -12.0 {
                         RolandTheme::METER_AMBER
                     } else {
-                        RolandTheme::METER_GREEN
+                        RolandTheme::TEXT_PRIMARY
                     };
-                    painter.rect_filled(seg_rect, CornerRadius::same(1), lit_color);
+                    buf.set_string(
+                        cx,
+                        y,
+                        "┃",
+                        Style::default()
+                            .fg(needle_color)
+                            .bg(RolandTheme::WELL_BG)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                } else if seg_db <= self.level_db {
+                    buf.set_string(
+                        cx,
+                        y,
+                        "▰",
+                        Style::default().fg(zone_color).bg(RolandTheme::WELL_BG),
+                    );
                 } else {
-                    painter.rect_filled(
-                        seg_rect,
-                        CornerRadius::same(1),
-                        RolandTheme::METER_SEGMENT_OFF,
+                    buf.set_string(
+                        cx,
+                        y,
+                        "▱",
+                        Style::default()
+                            .fg(RolandTheme::METER_OFF)
+                            .bg(RolandTheme::WELL_BG),
                     );
                 }
             }
-
-            // Draw Peak Hold needle
-            let norm_peak = Self::db_to_norm(self.peak_hold_db);
-            if norm_peak > 0.04 {
-                let peak_x = (inner_track.min.x + track_w * norm_peak)
-                    .clamp(inner_track.min.x, inner_track.max.x - 1.5);
-                let peak_color = if self.peak_hold_db >= -3.0 {
-                    RolandTheme::METER_RED
-                } else if self.peak_hold_db >= -12.0 {
-                    RolandTheme::METER_AMBER
-                } else {
-                    Color32::WHITE
-                };
-
-                painter.line_segment(
-                    [
-                        Pos2::new(peak_x, inner_track.min.y),
-                        Pos2::new(peak_x, inner_track.max.y),
-                    ],
-                    Stroke::new(1.5, peak_color),
-                );
-            }
         }
 
-        // 3. CLIP Indicator Badge
-        let clip_x = track_end_x + spacing;
-        let clip_rect = Rect::from_min_size(
-            Pos2::new(clip_x, rect.min.y),
-            Vec2::new(clip_badge_w, rect.height()),
-        );
+        let right_x = bar_start + bar_w as u16 + 1;
 
-        if self.is_clipped {
-            painter.rect_filled(clip_rect, CornerRadius::same(3), RolandTheme::METER_CLIP);
-            painter.rect_stroke(
-                clip_rect,
-                CornerRadius::same(3),
-                Stroke::new(1.0, Color32::from_rgb(255, 120, 150)),
-                StrokeKind::Inside,
-            );
-            painter.text(
-                clip_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "CLIP",
-                egui::FontId::monospace(9.0),
-                Color32::WHITE,
-            );
+        // 2. CLIP badge (4 cols)
+        let clip_style = if self.is_clipped {
+            Style::default()
+                .fg(RolandTheme::TEXT_ON_ACCENT)
+                .bg(RolandTheme::METER_RED)
+                .add_modifier(Modifier::BOLD)
         } else {
-            painter.rect_filled(clip_rect, CornerRadius::same(3), RolandTheme::PANEL_BG);
-            painter.rect_stroke(
-                clip_rect,
-                CornerRadius::same(3),
-                Stroke::new(1.0, RolandTheme::BORDER_SUBTLE),
-                StrokeKind::Inside,
-            );
-            painter.text(
-                clip_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "CLIP",
-                egui::FontId::monospace(9.0),
-                RolandTheme::TEXT_MUTED,
-            );
-        }
-
-        // 4. Numeric Readout Chip
-        let readout_x = clip_x + clip_badge_w + spacing;
-        let readout_rect = Rect::from_min_max(
-            Pos2::new(readout_x, rect.min.y),
-            Pos2::new(rect.max.x, rect.max.y),
-        );
-
-        painter.rect_filled(readout_rect, CornerRadius::same(3), RolandTheme::WELL_BG);
-        painter.rect_stroke(
-            readout_rect,
-            CornerRadius::same(3),
-            Stroke::new(1.0, RolandTheme::BORDER_SUBTLE),
-            StrokeKind::Inside,
-        );
-
-        let readout_text = if self.level_db <= -59.5 {
-            "-∞ dB".to_string()
-        } else {
-            format!("{:.1}dB", self.level_db)
+            Style::default()
+                .fg(RolandTheme::METER_OFF)
+                .bg(RolandTheme::WELL_BG)
         };
+        buf.set_string(right_x, y, "CLIP", clip_style);
 
-        let readout_color = if self.level_db >= -3.0 {
+        // 3. Right-aligned dBFS readout (8 cols)
+        let db_str = if self.level_db <= -59.5 {
+            "  -∞ dB".to_string()
+        } else {
+            format!("{:+.1} dB", self.level_db)
+        };
+        let readout = format!("{db_str:>8}");
+        let readout_color = if self.is_clipped {
             RolandTheme::METER_RED
         } else if self.level_db >= -12.0 {
             RolandTheme::METER_AMBER
         } else {
-            RolandTheme::TEXT_PRIMARY
+            RolandTheme::TEXT_SECONDARY
         };
-
-        painter.text(
-            readout_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            readout_text,
-            egui::FontId::monospace(10.0),
-            readout_color,
+        buf.set_string(
+            right_x + 5,
+            y,
+            &readout,
+            Style::default().fg(readout_color).bg(RolandTheme::PANEL_BG),
         );
-
-        let tooltip_text = if self.level_db <= -59.5 {
-            format!("Channel {}: Silent (-∞ dBFS)", self.channel_label)
-        } else {
-            format!(
-                "Channel {}: {:.1} dBFS | Peak Hold: {:.1} dBFS",
-                self.channel_label, self.level_db, self.peak_hold_db
-            )
-        };
-
-        response.on_hover_text(tooltip_text)
     }
+}
 
-    /// Renders a mathematically calibrated decibel scale directly aligned with the meter tracks.
-    pub fn draw_scale(ui: &mut Ui, width: f32, height: f32) -> Response {
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-        let painter = ui.painter_at(rect);
+/// Decibel scale tick bar aligned directly under `VuMeterWidget`.
+pub struct VuScaleWidget;
 
-        let channel_badge_w = 22.0;
-        let spacing = 5.0;
-        let clip_badge_w = 32.0;
-        let readout_w = 52.0;
+impl Widget for VuScaleWidget {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.height == 0 || area.width < 22 {
+            return;
+        }
 
-        let track_start_x = rect.min.x + channel_badge_w + spacing + 2.5;
-        let track_end_x = rect.max.x - (clip_badge_w + spacing + readout_w + spacing + 2.5);
-        let track_w = (track_end_x - track_start_x).max(10.0);
+        let bar_start = area.x + 4;
+        let bar_w = area.width.saturating_sub(18);
+        if bar_w < 8 {
+            return;
+        }
 
-        let marks: &[(f32, &str)] = &[
+        let ticks: &[(f32, &str)] = &[
             (-60.0, "-60"),
+            (-48.0, "-48"),
             (-36.0, "-36"),
             (-24.0, "-24"),
-            (-18.0, "-18"),
             (-12.0, "-12"),
             (-6.0, "-6"),
             (-3.0, "-3"),
             (0.0, "0"),
         ];
 
-        for &(db, label) in marks {
-            let norm = Self::db_to_norm(db);
-            let tick_x = track_start_x + norm * track_w;
-
-            // Hairline tick pointing upwards towards the meter track
-            painter.line_segment(
-                [
-                    Pos2::new(tick_x, rect.min.y),
-                    Pos2::new(tick_x, rect.min.y + 3.0),
-                ],
-                Stroke::new(1.0, RolandTheme::BORDER_COLOR),
-            );
+        let mut last_end = bar_start;
+        for &(db, label) in ticks {
+            let norm = VuMeterWidget::db_to_norm(db);
+            let mut pos = bar_start + (norm * (bar_w.saturating_sub(1)) as f32).round() as u16;
+            let len = label.len() as u16;
+            if pos + len > bar_start + bar_w {
+                pos = (bar_start + bar_w).saturating_sub(len);
+            }
+            if pos < last_end && db > -60.0 {
+                continue;
+            }
 
             let color = if db >= 0.0 {
                 RolandTheme::METER_RED
@@ -275,16 +205,14 @@ impl<'a> VuMeterWidget<'a> {
                 RolandTheme::TEXT_MUTED
             };
 
-            painter.text(
-                Pos2::new(tick_x, rect.min.y + 4.0),
-                egui::Align2::CENTER_TOP,
+            buf.set_string(
+                pos,
+                area.y,
                 label,
-                egui::FontId::monospace(8.5),
-                color,
+                Style::default().fg(color).bg(RolandTheme::PANEL_BG),
             );
+            last_end = pos + len + 1;
         }
-
-        response
     }
 }
 

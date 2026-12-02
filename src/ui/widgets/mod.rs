@@ -3,5 +3,5 @@ pub mod vu_meter;
 pub mod waveform;
 
 pub use oled_display::OledDisplayWidget;
-pub use vu_meter::VuMeterWidget;
-pub use waveform::WaveformView;
+pub use vu_meter::{VuMeterWidget, VuScaleWidget};
+pub use waveform::WaveformWidget;

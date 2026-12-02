@@ -1,15 +1,17 @@
-//! OLED Screen Studio UI view (`128 × 64` 1-bit Startup & Screensaver Animator).
+//! OLED Screen Studio TUI view (`128 × 64` 1-bit Startup & Screensaver Animator).
 //!
-//! Lets Linux users drop animated `.gif`, `.png`, `.jpg`, or `.webp` files (or pick
-//! built-in procedural presets), preview 1-bit dithering on an authentic `128 × 64`
-//! dot-matrix simulator, and sync `startup_1..2.bmp` and `screen_saver_1..16.bmp`
-//! directly to `EXPORT/PROJECT/PROJECT_XX/PICTURE/`.
+//! Renders animated GIFs, images, or built-in procedural presets on an exact
+//! `64 × 16` Unicode Braille `128 × 64` simulator, provides real-time 1-bit dithering,
+//! and writes hardware-compliant BMP packs directly to `EXPORT/PROJECT/PROJECT_XX/PICTURE/`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, CornerRadius, RichText, Slider, Stroke, Ui, Vec2};
-use egui_extras::{Size, StripBuilder};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 use strum::IntoEnumIterator;
 
 use crate::oled_studio::{
@@ -18,16 +20,9 @@ use crate::oled_studio::{
     image_to_gray_frame, load_frames_from_path,
 };
 use crate::sample_crate::model::SdCardInfo;
+use crate::ui::app::HitAreas;
 use crate::ui::theme::RolandTheme;
 use crate::ui::widgets::OledDisplayWidget;
-
-/// Focused sub-tabs for the lower control deck.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OledStudioSubTab {
-    #[default]
-    DitherTweak,
-    SdSync,
-}
 
 pub struct ScreenStudioState {
     pub source_label: String,
@@ -44,7 +39,6 @@ pub struct ScreenStudioState {
     pub amber_preview: bool,
     pub status_message: Option<(String, bool)>,
     pub show_hardware_guide: bool,
-    pub sub_tab: OledStudioSubTab,
 }
 
 impl Default for ScreenStudioState {
@@ -72,7 +66,6 @@ impl Default for ScreenStudioState {
             amber_preview: false,
             status_message: None,
             show_hardware_guide: false,
-            sub_tab: OledStudioSubTab::DitherTweak,
         }
     }
 }
@@ -97,7 +90,17 @@ impl ScreenStudioState {
         self.redither_all();
     }
 
-    pub fn load_file(&mut self, path: &std::path::Path) {
+    pub fn cycle_preset(&mut self) {
+        let presets: Vec<DemoPreset> = DemoPreset::iter().collect();
+        let idx = presets
+            .iter()
+            .position(|&p| p == self.active_preset)
+            .unwrap_or(0);
+        let next = presets[(idx + 1) % presets.len()];
+        self.load_preset(next);
+    }
+
+    pub fn load_file(&mut self, path: &Path) {
         match load_frames_from_path(path) {
             Ok(frames) => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
@@ -113,6 +116,19 @@ impl ScreenStudioState {
             Err(e) => {
                 self.status_message = Some((format!("Failed to decode image: {e}"), true));
             }
+        }
+    }
+
+    pub fn open_load_image_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Load Image or Animated GIF for SP-404MKII OLED")
+            .add_filter(
+                "Animations & Images",
+                &["gif", "png", "jpg", "jpeg", "webp", "bmp"],
+            )
+            .pick_file()
+        {
+            self.load_file(&path);
         }
     }
 
@@ -155,659 +171,585 @@ impl ScreenStudioState {
             true,
         ));
     }
+
+    pub fn tick_animation(&mut self) {
+        if self.is_playing && !self.mono_frames.is_empty() {
+            let interval = Duration::from_millis((1000 / self.fps.max(1)) as u64);
+            if self.last_frame_step.elapsed() >= interval {
+                self.last_frame_step = Instant::now();
+                self.current_frame = (self.current_frame + 1) % self.mono_frames.len();
+            }
+        }
+    }
+
+    pub fn sync_default_project(&mut self, detected_sd: Option<&SdCardInfo>) {
+        if let Some(card) = detected_sd
+            && !card.exported_projects.is_empty()
+            && !card.exported_projects.contains(&self.target_project_name)
+            && self.target_project_name == "PROJECT_01"
+            && let Some(first_proj) = card.exported_projects.first()
+        {
+            self.target_project_name = first_proj.clone();
+        }
+    }
+
+    pub fn step_back(&mut self) {
+        if !self.mono_frames.is_empty() {
+            self.is_playing = false;
+            let n = self.mono_frames.len();
+            self.current_frame = self.current_frame.checked_sub(1).unwrap_or(n - 1);
+        }
+    }
+
+    pub fn step_forward(&mut self) {
+        if !self.mono_frames.is_empty() {
+            self.is_playing = false;
+            self.current_frame = (self.current_frame + 1) % self.mono_frames.len();
+        }
+    }
+
+    pub fn cycle_fps_up(&mut self) {
+        const STEPS: &[u32] = &[4, 6, 8, 10, 12, 16];
+        let next = STEPS.iter().copied().find(|&f| f > self.fps).unwrap_or(16);
+        self.fps = next;
+    }
+
+    pub fn cycle_fps_down(&mut self) {
+        const STEPS: &[u32] = &[4, 6, 8, 10, 12, 16];
+        let prev = STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&f| f < self.fps)
+            .unwrap_or(4);
+        self.fps = prev;
+    }
+
+    pub fn cycle_dither_mode(&mut self) {
+        let modes: Vec<DitherMode> = DitherMode::iter().collect();
+        let idx = modes
+            .iter()
+            .position(|&m| m == self.adjustments.dither_mode)
+            .unwrap_or(0);
+        self.adjustments.dither_mode = modes[(idx + 1) % modes.len()];
+        self.redither_all();
+    }
+
+    pub fn adjust_threshold(&mut self, delta: i16) {
+        let next = (i16::from(self.adjustments.threshold) + delta).clamp(8, 248) as u8;
+        if next != self.adjustments.threshold {
+            self.adjustments.threshold = next;
+            self.redither_all();
+        }
+    }
+
+    pub fn adjust_contrast(&mut self, delta: f32) {
+        let next = ((self.adjustments.contrast + delta) * 100.0).round() / 100.0;
+        let clamped = next.clamp(-0.70, 0.90);
+        if (clamped - self.adjustments.contrast).abs() > f32::EPSILON {
+            self.adjustments.contrast = clamped;
+            self.redither_all();
+        }
+    }
+
+    pub fn cycle_export_target(&mut self) {
+        let targets: Vec<OledExportTarget> = OledExportTarget::iter().collect();
+        let idx = targets
+            .iter()
+            .position(|&t| t == self.export_target)
+            .unwrap_or(0);
+        self.export_target = targets[(idx + 1) % targets.len()];
+    }
+
+    pub fn step_project_slot(&mut self, delta: isize) {
+        let current_num = self
+            .target_project_name
+            .strip_prefix("PROJECT_")
+            .and_then(|s| s.parse::<isize>().ok())
+            .unwrap_or(1);
+        let next = (current_num - 1 + delta).rem_euclid(16) + 1;
+        self.target_project_name = format!("PROJECT_{next:02}");
+    }
+
+    pub fn sync_to_sd(&mut self, detected_sd: Option<&SdCardInfo>) {
+        let Some(sd) = detected_sd else {
+            self.status_message = Some(("No SD card mounted to sync OLED pack".to_string(), true));
+            return;
+        };
+        if sd.is_read_only {
+            self.status_message =
+                Some(("SD card is read-only (check lock switch)".to_string(), true));
+            return;
+        }
+        let picture_dir = sd.project_picture_dir(&self.target_project_name);
+        match export_oled_pack_to_dir(&self.mono_frames, &picture_dir, self.export_target) {
+            Ok(files) => {
+                self.status_message = Some((
+                    format!(
+                        "Synced {} BMPs to {}/PICTURE/ (Re-import project on SP-404)",
+                        files.len(),
+                        self.target_project_name
+                    ),
+                    false,
+                ));
+                self.show_hardware_guide = true;
+            }
+            Err(e) => {
+                self.status_message = Some((format!("SD Sync error: {e}"), true));
+            }
+        }
+    }
+
+    pub fn open_export_folder_dialog(&mut self) {
+        if let Some(folder) = rfd::FileDialog::new()
+            .set_title("Export SP-404MKII 1-Bit BMP Pack to Folder")
+            .pick_folder()
+        {
+            match export_oled_pack_to_dir(&self.mono_frames, &folder, self.export_target) {
+                Ok(files) => {
+                    self.status_message = Some((
+                        format!("Exported {} BMPs to {}", files.len(), folder.display()),
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    self.status_message = Some((format!("Export error: {e}"), true));
+                }
+            }
+        }
+    }
 }
 
-pub fn show_screen_studio_ui(
-    ui: &mut Ui,
-    state: &mut ScreenStudioState,
+fn render_slider_bar(value_norm: f32, width: usize) -> String {
+    if width < 3 {
+        return String::new();
+    }
+    let clamped = value_norm.clamp(0.0, 1.0);
+    let pos = ((clamped * (width.saturating_sub(1)) as f32).round() as usize).min(width - 1);
+    let mut s = String::with_capacity(width);
+    for i in 0..width {
+        if i == pos {
+            s.push('●');
+        } else if i < pos {
+            s.push('━');
+        } else {
+            s.push('─');
+        }
+    }
+    s
+}
+
+pub fn render_screen_view(
+    frame: &mut Frame,
+    area: Rect,
+    state: &ScreenStudioState,
+    detected_sd: Option<&SdCardInfo>,
+    hit_areas: &mut HitAreas,
+) {
+    hit_areas.oled_bezel = None;
+
+    if area.width >= 108 {
+        let cols = Layout::horizontal([Constraint::Length(68), Constraint::Fill(1)]).split(area);
+        let left_rows =
+            Layout::vertical([Constraint::Length(18), Constraint::Fill(1)]).split(cols[0]);
+        let right_rows =
+            Layout::vertical([Constraint::Length(10), Constraint::Fill(1)]).split(cols[1]);
+
+        render_oled_bezel(frame, left_rows[0], state, hit_areas);
+        render_transport_card(frame, left_rows[1], state);
+        render_dither_card(frame, right_rows[0], state);
+        render_sync_card(frame, right_rows[1], state, detected_sd);
+    } else {
+        let top_h = 22.min(area.height.saturating_sub(11).max(10));
+        let v_split =
+            Layout::vertical([Constraint::Length(top_h), Constraint::Fill(1)]).split(area);
+        let top_rows =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(4)]).split(v_split[0]);
+        let bottom_cols =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(v_split[1]);
+
+        render_oled_bezel(frame, top_rows[0], state, hit_areas);
+        render_transport_card(frame, top_rows[1], state);
+        render_dither_card(frame, bottom_cols[0], state);
+        render_sync_card(frame, bottom_cols[1], state, detected_sd);
+    }
+
+    if state.show_hardware_guide {
+        render_hardware_guide_modal(frame, area);
+    }
+}
+
+fn render_oled_bezel(
+    frame: &mut Frame,
+    area: Rect,
+    state: &ScreenStudioState,
+    hit_areas: &mut HitAreas,
+) {
+    hit_areas.oled_bezel = Some(area);
+    if let Some(mono) = state.mono_frames.get(state.current_frame) {
+        frame.render_widget(
+            OledDisplayWidget::new(
+                mono,
+                state.amber_preview,
+                state.current_frame,
+                state.mono_frames.len(),
+                state.is_playing,
+            ),
+            area,
+        );
+    }
+}
+
+fn render_transport_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState) {
+    let block = RolandTheme::rack_block("TRANSPORT & INGEST", false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let total = state.mono_frames.len().max(1);
+    let progress = if total > 1 {
+        state.current_frame as f32 / (total - 1) as f32
+    } else {
+        0.0
+    };
+    let bar_w = (inner.width as usize).saturating_sub(34).clamp(6, 24);
+    let scrub_bar = render_slider_bar(progress, bar_w);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .split(inner);
+
+    let (tint_label, tint_col) = if state.amber_preview {
+        ("Amber", RolandTheme::ACCENT_AMBER)
+    } else {
+        ("White", RolandTheme::TEXT_PRIMARY)
+    };
+
+    if rows[0].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                RolandTheme::key_span("Space"),
+                RolandTheme::label_span(if state.is_playing {
+                    " Pause  "
+                } else {
+                    " Play   "
+                }),
+                RolandTheme::key_span("←/→"),
+                RolandTheme::label_span(" Step  "),
+                Span::styled(scrub_bar, Style::default().fg(RolandTheme::ACCENT_ORANGE)),
+                Span::raw(" "),
+                RolandTheme::key_span("[/]"),
+                Span::styled(
+                    format!(" {} FPS  ", state.fps),
+                    Style::default().fg(RolandTheme::TEXT_PRIMARY),
+                ),
+                RolandTheme::key_span("t"),
+                Span::styled(format!(" {tint_label}"), Style::default().fg(tint_col)),
+            ])),
+            rows[0],
+        );
+    }
+
+    if rows[1].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("SOURCE: ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled(
+                    &state.source_label,
+                    Style::default()
+                        .fg(RolandTheme::TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("   "),
+                RolandTheme::key_span("o"),
+                RolandTheme::label_span(" Load  "),
+                RolandTheme::key_span("p"),
+                RolandTheme::label_span(" Paste  "),
+                RolandTheme::key_span("d"),
+                RolandTheme::label_span(" Preset"),
+            ])),
+            rows[1],
+        );
+    }
+
+    if rows[2].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(
+                "Tip: Drop any .gif/.png/.jpg onto terminal or click OLED bezel to Play/Pause",
+                Style::default().fg(RolandTheme::TEXT_MUTED),
+            )])),
+            rows[2],
+        );
+    }
+}
+
+fn render_dither_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState) {
+    let block = RolandTheme::rack_block("1. DITHER ENGINE", false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .split(inner);
+
+    if rows[0].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("MODE:   ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled(
+                    state.adjustments.dither_mode.to_string(),
+                    Style::default()
+                        .fg(RolandTheme::ACCENT_CYAN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                RolandTheme::key_span("m"),
+            ])),
+            rows[0],
+        );
+    }
+
+    if rows[1].height > 0 {
+        let norm = (f32::from(state.adjustments.threshold) - 8.0) / 240.0;
+        let bar_w = (inner.width as usize).saturating_sub(24).clamp(6, 20);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("THRESH: ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled(
+                    render_slider_bar(norm, bar_w),
+                    Style::default().fg(RolandTheme::ACCENT_ORANGE),
+                ),
+                Span::styled(
+                    format!(" {:>3} ", state.adjustments.threshold),
+                    Style::default()
+                        .fg(RolandTheme::TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                RolandTheme::key_span("-/+"),
+            ])),
+            rows[1],
+        );
+    }
+
+    if rows[2].height > 0 {
+        let norm = (state.adjustments.contrast + 0.70) / 1.60;
+        let bar_w = (inner.width as usize).saturating_sub(25).clamp(6, 20);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("CONTR:  ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled(
+                    render_slider_bar(norm, bar_w),
+                    Style::default().fg(RolandTheme::ACCENT_AMBER),
+                ),
+                Span::styled(
+                    format!(" {:+.2} ", state.adjustments.contrast),
+                    Style::default()
+                        .fg(RolandTheme::TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                RolandTheme::key_span(",/."),
+            ])),
+            rows[2],
+        );
+    }
+
+    if rows[3].height > 0 {
+        let (inv_txt, inv_col) = if state.adjustments.invert {
+            ("[ON] ", RolandTheme::ACCENT_ORANGE)
+        } else {
+            ("[OFF]", RolandTheme::TEXT_MUTED)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("INVERT: ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled(
+                    inv_txt,
+                    Style::default().fg(inv_col).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                RolandTheme::key_span("i"),
+                RolandTheme::label_span(" Invert  "),
+                RolandTheme::key_span("0"),
+                RolandTheme::label_span(" Reset"),
+            ])),
+            rows[3],
+        );
+    }
+}
+
+fn render_sync_card(
+    frame: &mut Frame,
+    area: Rect,
+    state: &ScreenStudioState,
     detected_sd: Option<&SdCardInfo>,
 ) {
-    // 1. Repaint loop if flipbook is playing
-    if state.is_playing {
-        ui.ctx().request_repaint();
+    let block = RolandTheme::rack_block("2. SD PROJECT SYNC", true);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .split(inner);
+
+    let (sd_badge, sd_badge_col) = if let Some(sd) = detected_sd {
+        if sd.is_read_only {
+            ("[LOCKED]", RolandTheme::METER_RED)
+        } else if sd.exported_projects.contains(&state.target_project_name) {
+            ("[ON SD]", RolandTheme::METER_GREEN)
+        } else {
+            ("[NEW]", RolandTheme::ACCENT_AMBER)
+        }
+    } else {
+        ("[NO SD]", RolandTheme::TEXT_MUTED)
+    };
+
+    if rows[0].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("SLOT:   ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled(
+                    &state.target_project_name,
+                    Style::default()
+                        .fg(RolandTheme::TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(sd_badge, Style::default().fg(sd_badge_col)),
+                Span::raw(" "),
+                RolandTheme::key_span("s/S"),
+            ])),
+            rows[0],
+        );
     }
 
-    // 2. Handle Wayland / X11 Drag-and-Drop of GIFs or images
-    let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
-        i.raw
-            .dropped_files
-            .iter()
-            .map(|f| f.path().to_path_buf())
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect()
-    });
-    if let Some(first_path) = dropped.first() {
-        state.load_file(first_path);
+    if rows[1].height > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("PACK:   ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled(
+                    state.export_target.to_string(),
+                    Style::default().fg(RolandTheme::ACCENT_CYAN),
+                ),
+                Span::raw(" "),
+                RolandTheme::key_span("k"),
+            ])),
+            rows[1],
+        );
     }
 
-    // 3. Keyboard Transport Shortcuts (Guarded against typing in inputs!)
-    if !ui.ctx().egui_wants_keyboard_input() {
-        if ui.input(|i| i.key_pressed(egui::Key::Space)) {
-            state.is_playing = !state.is_playing;
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && !state.mono_frames.is_empty() {
-            state.is_playing = false;
-            let n = state.mono_frames.len();
-            state.current_frame = state.current_frame.checked_sub(1).unwrap_or(n - 1);
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) && !state.mono_frames.is_empty() {
-            state.is_playing = false;
-            state.current_frame = (state.current_frame + 1) % state.mono_frames.len();
-        }
+    let sd_ready = detected_sd.is_some_and(|sd| !sd.is_read_only);
+    if rows[2].height > 0 {
+        let sync_style = if sd_ready {
+            Style::default()
+                .fg(RolandTheme::TEXT_ON_ACCENT)
+                .bg(RolandTheme::ACCENT_ORANGE)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(RolandTheme::TEXT_MUTED)
+                .bg(RolandTheme::WELL_BG)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" [w / Enter] SYNC TO SD PROJECT ", sync_style),
+                Span::raw("  "),
+                RolandTheme::key_span("f"),
+                RolandTheme::label_span(" Folder  "),
+                RolandTheme::key_span("g"),
+                RolandTheme::label_span(" Steps"),
+            ])),
+            rows[2],
+        );
     }
 
-    // 4. Default target_project_name to first exported project on SD if available
-    if let Some(card) = detected_sd
-        && !card.exported_projects.is_empty()
-        && !card.exported_projects.contains(&state.target_project_name)
-        && state.target_project_name == "PROJECT_01"
-        && let Some(first_proj) = card.exported_projects.first()
+    if rows[3].height > 0
+        && let Some((ref msg, is_err)) = state.status_message
     {
-        state.target_project_name = first_proj.clone();
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                msg,
+                Style::default().fg(if is_err {
+                    RolandTheme::METER_RED
+                } else {
+                    RolandTheme::METER_GREEN
+                }),
+            ))),
+            rows[3],
+        );
     }
+}
 
-    // 5. Advance flipbook animation timer if playing
-    if state.is_playing && !state.mono_frames.is_empty() {
-        let interval = Duration::from_millis((1000 / state.fps.max(1)) as u64);
-        if state.last_frame_step.elapsed() >= interval {
-            state.last_frame_step = Instant::now();
-            state.current_frame = (state.current_frame + 1) % state.mono_frames.len();
-        }
-    }
+fn render_hardware_guide_modal(frame: &mut Frame, area: Rect) {
+    let w = 68.min(area.width.saturating_sub(4)).max(24);
+    let h = 9.min(area.height.saturating_sub(2)).max(6);
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
 
-    // Natural Vertical Scroll Area: Fluid sizing with zero clipping across all window heights
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+    frame.render_widget(Clear, popup);
+    let block = RolandTheme::rack_block("SP-404MKII HARDWARE IMPORT STEPS", true);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
 
-            // ================================================================
-            // UPPER HERO STAGE: Ingest, 128×64 OLED Screen & Transport
-            // ================================================================
-            RolandTheme::rack_card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+    let text = vec![
+        Line::from(vec![
+            Span::styled(
+                "1. ",
+                Style::default()
+                    .fg(RolandTheme::ACCENT_AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("On SP-404MKII: SHIFT + PAD 14 -> EXPORT -> PROJECT to SD card."),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "2. ",
+                Style::default()
+                    .fg(RolandTheme::ACCENT_AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Press [w / Enter] in OLED Studio to write 1-bit BMPs into PICTURE/."),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "3. ",
+                Style::default()
+                    .fg(RolandTheme::ACCENT_AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("On SP-404MKII: SHIFT + PAD 13 (UTILITY) -> SYSTEM -> Screen Saver: Custom."),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                "4. ",
+                Style::default()
+                    .fg(RolandTheme::ACCENT_AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("Then SHIFT + PAD 14 -> IMPORT -> PROJECT to load your animation."),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            RolandTheme::key_span("g / Esc"),
+            RolandTheme::label_span(" Close steps guide"),
+        ]),
+    ];
 
-                    // Top Card Header: Hardware OLED Label & Amber Tint Toggle
-                    let mut amber = state.amber_preview;
-                    RolandTheme::section_header(ui, "HARDWARE OLED SIMULATOR (128×64)", |ui| {
-                        if ui
-                            .checkbox(&mut amber, RichText::new("Amber Tint").size(9.5))
-                            .on_hover_text("Toggle between Classic White OLED and Roland Amber preview")
-                            .changed()
-                        {
-                            state.amber_preview = amber;
-                        }
-                        ui.separator();
-                        ui.label(
-                            RichText::new(&state.source_label)
-                                .size(9.5)
-                                .color(RolandTheme::TEXT_MUTED)
-                                .monospace(),
-                        );
-                    });
-
-                    // Row 1: Source Ingestion Toolbar in recessed hardware well
-                    egui::Frame::new()
-                        .fill(RolandTheme::WELL_BG)
-                        .stroke(Stroke::new(1.0, RolandTheme::BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let load_btn = egui::Button::new(
-                                    RichText::new("Load Image")
-                                        .size(9.5)
-                                        .monospace()
-                                        .strong()
-                                        .color(RolandTheme::ACCENT_ORANGE),
-                                )
-                                .min_size(Vec2::new(84.0, 20.0));
-
-                                if ui
-                                    .add(load_btn)
-                                    .on_hover_text(
-                                        "Load any animated .gif, .png, .jpg, .webp, or .bmp (auto-crops to 128×64)",
-                                    )
-                                    .clicked()
-                                    && let Some(path) = rfd::FileDialog::new()
-                                        .add_filter(
-                                            "Animations & Images",
-                                            &["gif", "png", "jpg", "jpeg", "webp", "bmp"],
-                                        )
-                                        .pick_file()
-                                {
-                                    state.load_file(&path);
-                                }
-
-                                let paste_btn = egui::Button::new(
-                                    RichText::new("Paste")
-                                        .size(9.5)
-                                        .monospace()
-                                        .strong()
-                                        .color(RolandTheme::TEXT_PRIMARY),
-                                )
-                                .min_size(Vec2::new(54.0, 20.0));
-
-                                if ui
-                                    .add(paste_btn)
-                                    .on_hover_text(
-                                        "Paste an image or file path directly from your Linux clipboard",
-                                    )
-                                    .clicked()
-                                {
-                                    state.paste_from_clipboard();
-                                }
-
-                                let mut chosen_preset = state.active_preset;
-                                let combo_w = (ui.available_width() - 4.0).max(120.0);
-                                egui::ComboBox::from_id_salt("oled_demo_preset")
-                                    .selected_text(
-                                        RichText::new(format!("Preset: {chosen_preset}"))
-                                            .size(9.5)
-                                            .monospace(),
-                                    )
-                                    .width(combo_w)
-                                    .show_ui(ui, |ui| {
-                                        for p in DemoPreset::iter() {
-                                            ui.selectable_value(
-                                                &mut chosen_preset,
-                                                p,
-                                                p.to_string(),
-                                            );
-                                        }
-                                    });
-                                if chosen_preset != state.active_preset {
-                                    state.load_preset(chosen_preset);
-                                }
-                            });
-                        });
-
-                    ui.add_space(4.0);
-
-                    // Row 2: Hero OLED Bezel
-                    if let Some(frame) = state.mono_frames.get(state.current_frame) {
-                        let resp = OledDisplayWidget::new(
-                            frame,
-                            state.amber_preview,
-                            state.current_frame,
-                            state.mono_frames.len(),
-                        )
-                        .show(ui);
-                        if resp.clicked() {
-                            state.is_playing = !state.is_playing;
-                        }
-                    }
-
-                    ui.add_space(3.0);
-
-                    // Row 3: Docked Transport Bar (Play/Pause, Step Back, Step Fwd, Scrubber, FPS)
-                    ui.horizontal(|ui| {
-                        let play_label = if state.is_playing { "Pause" } else { "Play" };
-                        let play_btn = egui::Button::new(
-                            RichText::new(play_label)
-                                .size(9.5)
-                                .color(RolandTheme::TEXT_PRIMARY)
-                                .strong(),
-                        );
-                        if ui.add_sized(Vec2::new(48.0, 18.0), play_btn).clicked() {
-                            state.is_playing = !state.is_playing;
-                        }
-
-                        // Step backward
-                        let step_back = egui::Button::new(RichText::new("◀").size(9.0));
-                        if ui
-                            .add_sized(Vec2::new(20.0, 18.0), step_back)
-                            .on_hover_text("Previous frame (or Left Arrow)")
-                            .clicked()
-                            && !state.mono_frames.is_empty()
-                        {
-                            state.is_playing = false;
-                            let n = state.mono_frames.len();
-                            state.current_frame = state.current_frame.checked_sub(1).unwrap_or(n - 1);
-                        }
-
-                        // Step forward
-                        let step_fwd = egui::Button::new(RichText::new("▶").size(9.0));
-                        if ui
-                            .add_sized(Vec2::new(20.0, 18.0), step_fwd)
-                            .on_hover_text("Next frame (or Right Arrow)")
-                            .clicked()
-                            && !state.mono_frames.is_empty()
-                        {
-                            state.is_playing = false;
-                            state.current_frame = (state.current_frame + 1) % state.mono_frames.len();
-                        }
-
-                        // Frame scrubber
-                        let max_idx = state.mono_frames.len().saturating_sub(1);
-                        let mut frame_num = state.current_frame + 1;
-                        let slider_w = (ui.available_width() - 76.0).max(60.0);
-                        ui.spacing_mut().slider_width = slider_w;
-                        if ui
-                            .add(
-                                Slider::new(&mut frame_num, 1..=(max_idx + 1).max(1))
-                                    .prefix("Frame ")
-                                    .trailing_fill(true),
-                            )
-                            .changed()
-                        {
-                            state.is_playing = false;
-                            state.current_frame = (frame_num - 1).min(max_idx);
-                        }
-
-                        // FPS selector
-                        egui::ComboBox::from_id_salt("oled_fps_selector")
-                            .selected_text(RichText::new(format!("{} FPS", state.fps)).size(9.0))
-                            .width(62.0)
-                            .show_ui(ui, |ui| {
-                                for f in [4, 6, 8, 10, 12, 16] {
-                                    ui.selectable_value(&mut state.fps, f, format!("{f} FPS"));
-                                }
-                            });
-                    });
-                });
-
-                ui.add_space(RolandTheme::CARD_GAP);
-
-                // ================================================================
-                // LOWER CONTROL DECK: Dual-Tab Controller ([DITHER] / [SD SYNC])
-                // ================================================================
-                let mut changed = false;
-
-                RolandTheme::rack_card_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-
-                    // Segmented Sub-Tab Header Bar
-                    StripBuilder::new(ui)
-                        .size(Size::relative(0.5))
-                        .size(Size::remainder())
-                        .horizontal(|mut tabs| {
-                            tabs.cell(|ui| {
-                                if RolandTheme::tab_button(
-                                    ui,
-                                    state.sub_tab == OledStudioSubTab::DitherTweak,
-                                    "1. DITHER ENGINE",
-                                )
-                                .clicked()
-                                {
-                                    state.sub_tab = OledStudioSubTab::DitherTweak;
-                                }
-                            });
-                            tabs.cell(|ui| {
-                                if RolandTheme::tab_button(
-                                    ui,
-                                    state.sub_tab == OledStudioSubTab::SdSync,
-                                    "2. SD PROJECT SYNC",
-                                )
-                                .clicked()
-                                {
-                                    state.sub_tab = OledStudioSubTab::SdSync;
-                                }
-                            });
-                        });
-
-                    ui.add_space(4.0);
-
-                    // Tab Body
-                    match state.sub_tab {
-                        OledStudioSubTab::DitherTweak => {
-                            // ====================================================
-                            // SUB-TAB 1: DITHER ENGINE & FULL-WIDTH SLIDERS
-                            // ====================================================
-                            RolandTheme::form_grid(ui, "oled_dither_grid", |ui| {
-                                // Row 1: Dither Mode & Invert
-                                RolandTheme::grid_label(ui, "DITHER MODE");
-                                ui.horizontal(|ui| {
-                                    let combo_w = (ui.available_width() - 95.0).max(140.0);
-                                    egui::ComboBox::from_id_salt("oled_dither_mode")
-                                        .selected_text(
-                                            RichText::new(state.adjustments.dither_mode.to_string())
-                                                .size(9.5),
-                                        )
-                                        .width(combo_w)
-                                        .show_ui(ui, |ui| {
-                                            for mode in DitherMode::iter() {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut state.adjustments.dither_mode,
-                                                        mode,
-                                                        mode.to_string(),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    changed = true;
-                                                }
-                                            }
-                                        });
-
-                                    if ui
-                                        .checkbox(
-                                            &mut state.adjustments.invert,
-                                            RichText::new("Invert B/W").size(9.0),
-                                        )
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                });
-                                ui.end_row();
-
-                                // Row 2: Full-Width Threshold Slider
-                                RolandTheme::grid_label(ui, "THRESHOLD");
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().slider_width =
-                                        (ui.available_width() - 50.0).max(120.0);
-                                    if ui
-                                        .add(
-                                            Slider::new(&mut state.adjustments.threshold, 8..=248)
-                                                .show_value(true)
-                                                .trailing_fill(true),
-                                        )
-                                        .on_hover_text("1-Bit Luminance Cutoff Threshold (8..248)")
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                });
-                                ui.end_row();
-
-                                // Row 3: Full-Width Contrast Slider
-                                RolandTheme::grid_label(ui, "CONTRAST");
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().slider_width =
-                                        (ui.available_width() - 50.0).max(120.0);
-                                    if ui
-                                        .add(
-                                            Slider::new(
-                                                &mut state.adjustments.contrast,
-                                                -0.7..=0.9,
-                                            )
-                                            .prefix("C ")
-                                            .fixed_decimals(2)
-                                            .trailing_fill(true),
-                                        )
-                                        .on_hover_text("Pre-dither contrast curve (-0.7..+0.9)")
-                                        .changed()
-                                    {
-                                        changed = true;
-                                    }
-                                });
-                                ui.end_row();
-                            });
-
-                            ui.add_space(4.0);
-
-                            // Dither Footer / Navigation
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "128×64 1-bit BMP • {} Frames",
-                                        state.mono_frames.len()
-                                    ))
-                                    .size(9.0)
-                                    .color(RolandTheme::TEXT_MUTED)
-                                    .monospace(),
-                                );
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let next_btn = egui::Button::new(
-                                            RichText::new("Next: SD Sync ➔")
-                                                .size(9.5)
-                                                .color(RolandTheme::ACCENT_ORANGE)
-                                                .strong(),
-                                        );
-                                        if ui.add(next_btn).clicked() {
-                                            state.sub_tab = OledStudioSubTab::SdSync;
-                                        }
-
-                                        if ui
-                                            .small_button("Reset")
-                                            .on_hover_text("Reset dithering & contrast to defaults")
-                                            .clicked()
-                                        {
-                                            state.adjustments = OledAdjustments::default();
-                                            changed = true;
-                                        }
-                                    },
-                                );
-                            });
-                        }
-
-                        OledStudioSubTab::SdSync => {
-                            // ====================================================
-                            // SUB-TAB 2: SD PROJECT SYNC & HARDWARE DEPLOYMENT
-                            // ====================================================
-                            RolandTheme::form_grid(ui, "oled_sync_grid", |ui| {
-                                // Row 1: Target Project Slot
-                                RolandTheme::grid_label(ui, "SD PROJECT");
-                                ui.horizontal(|ui| {
-                                    egui::ComboBox::from_id_salt("oled_sync_proj_slot")
-                                        .selected_text(
-                                            RichText::new(&state.target_project_name)
-                                                .size(9.5)
-                                                .monospace(),
-                                        )
-                                        .width(110.0)
-                                        .show_ui(ui, |ui| {
-                                            for i in 1..=16 {
-                                                let slot = format!("PROJECT_{i:02}");
-                                                ui.selectable_value(
-                                                    &mut state.target_project_name,
-                                                    slot.clone(),
-                                                    slot,
-                                                );
-                                            }
-                                        });
-
-                                    if let Some(sd) = detected_sd {
-                                        let exists = sd
-                                            .exported_projects
-                                            .contains(&state.target_project_name);
-                                        let (badge_txt, badge_col) = if exists {
-                                            ("[ON SD CARD]", RolandTheme::METER_GREEN)
-                                        } else {
-                                            ("[NEW FOLDER]", RolandTheme::ACCENT_AMBER)
-                                        };
-                                        ui.label(
-                                            RichText::new(badge_txt)
-                                                .size(9.0)
-                                                .color(badge_col)
-                                                .monospace(),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new("[NO SD DETECTED]")
-                                                .size(9.0)
-                                                .color(RolandTheme::TEXT_MUTED)
-                                                .monospace(),
-                                        );
-                                    }
-                                });
-                                ui.end_row();
-
-                                // Row 2: Target File Pack (Startup vs Screensaver)
-                                RolandTheme::grid_label(ui, "TARGET PACK");
-                                ui.horizontal(|ui| {
-                                    let target_w = (ui.available_width() - 10.0).max(180.0);
-                                    egui::ComboBox::from_id_salt("oled_sync_target_pack")
-                                        .selected_text(
-                                            RichText::new(state.export_target.to_string())
-                                                .size(9.5),
-                                        )
-                                        .width(target_w)
-                                        .show_ui(ui, |ui| {
-                                            for t in OledExportTarget::iter() {
-                                                ui.selectable_value(
-                                                    &mut state.export_target,
-                                                    t,
-                                                    t.to_string(),
-                                                );
-                                            }
-                                        });
-                                });
-                                ui.end_row();
-                            });
-
-                            ui.add_space(4.0);
-
-                            // Primary Action Bar
-                            let sd_ready = detected_sd.is_some_and(|sd| !sd.is_read_only);
-                            StripBuilder::new(ui)
-                                .size(Size::relative(0.50))
-                                .size(Size::relative(0.32))
-                                .size(Size::remainder())
-                                .horizontal(|mut bar| {
-                                    bar.cell(|ui| {
-                                        let sync_btn = egui::Button::new(
-                                            RichText::new("SYNC TO SD PROJECT")
-                                                .size(9.5)
-                                                .monospace()
-                                                .color(if sd_ready {
-                                                    RolandTheme::TEXT_ON_ACCENT
-                                                } else {
-                                                    RolandTheme::TEXT_MUTED
-                                                })
-                                                .strong(),
-                                        )
-                                        .fill(if sd_ready {
-                                            RolandTheme::ACCENT_ORANGE
-                                        } else {
-                                            Color32::from_rgb(24, 26, 34)
-                                        })
-                                        .min_size(Vec2::new(ui.available_width(), 22.0));
-
-                                        if ui
-                                            .add_enabled(sd_ready, sync_btn)
-                                            .on_hover_text(
-                                                "Writes startup_1..2.bmp and screen_saver_1..16.bmp into EXPORT/PROJECT/PROJECT_XX/PICTURE/",
-                                            )
-                                            .clicked()
-                                            && let Some(sd) = detected_sd
-                                        {
-                                            let picture_dir = sd
-                                                .project_picture_dir(&state.target_project_name);
-                                            match export_oled_pack_to_dir(
-                                                &state.mono_frames,
-                                                &picture_dir,
-                                                state.export_target,
-                                            ) {
-                                                Ok(files) => {
-                                                    state.status_message = Some((
-                                                        format!(
-                                                            "Synced {} BMPs to {}/PICTURE/ (Re-import on SP-404)",
-                                                            files.len(),
-                                                            state.target_project_name
-                                                        ),
-                                                        false,
-                                                    ));
-                                                    state.show_hardware_guide = true;
-                                                }
-                                                Err(e) => {
-                                                    state.status_message = Some((
-                                                        format!("SD Sync error: {e}"),
-                                                        true,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    });
-
-                                    bar.cell(|ui| {
-                                        let btn = egui::Button::new(
-                                            RichText::new("Export Folder")
-                                                .size(9.5)
-                                                .color(RolandTheme::TEXT_PRIMARY),
-                                        )
-                                        .min_size(Vec2::new(ui.available_width(), 22.0));
-
-                                        if ui
-                                            .add(btn)
-                                            .on_hover_text(
-                                                "Export 1-bit BMP files to any local folder on your PC",
-                                            )
-                                            .clicked()
-                                            && let Some(folder) =
-                                                rfd::FileDialog::new().pick_folder()
-                                        {
-                                            match export_oled_pack_to_dir(
-                                                &state.mono_frames,
-                                                &folder,
-                                                state.export_target,
-                                            ) {
-                                                Ok(files) => {
-                                                    state.status_message = Some((
-                                                        format!(
-                                                            "Exported {} BMPs to {}",
-                                                            files.len(),
-                                                            folder.display()
-                                                        ),
-                                                        false,
-                                                    ));
-                                                }
-                                                Err(e) => {
-                                                    state.status_message = Some((
-                                                        format!("Export error: {e}"),
-                                                        true,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    });
-
-                                    bar.cell(|ui| {
-                                        let btn = egui::Button::selectable(
-                                            state.show_hardware_guide,
-                                            RichText::new("Steps").size(9.5),
-                                        )
-                                        .min_size(Vec2::new(ui.available_width(), 22.0));
-
-                                        if ui.add(btn).clicked() {
-                                            state.show_hardware_guide =
-                                                !state.show_hardware_guide;
-                                        }
-                                    });
-                                });
-
-                            // Optional collapsible Hardware Guide
-                            if state.show_hardware_guide {
-                                ui.add_space(3.0);
-                                egui::Frame::new()
-                                    .fill(RolandTheme::WELL_BG)
-                                    .stroke(Stroke::new(1.0, RolandTheme::BORDER_SUBTLE))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(egui::Margin::symmetric(8, 4))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(
-                                                "1. SP-404MKII: SHIFT+PAD 14 -> EXPORT -> PROJECT to SD.\n\
-                                                 2. Click 'SYNC TO SD PROJECT' above to write the 1-bit BMPs.\n\
-                                                 3. SP-404MKII: SHIFT+PAD 13 (UTILITY) -> Screen Saver: Custom, then SHIFT+PAD 14 IMPORT.",
-                                            )
-                                            .size(8.5)
-                                            .color(RolandTheme::ACCENT_AMBER),
-                                        );
-                                    });
-                            }
-                        }
-                    }
-
-                    if changed {
-                        state.redither_all();
-                    }
-
-                    // Status Message Display (Green on success, red on error)
-                    if let Some((ref msg, is_err)) = state.status_message {
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(msg).size(9.0).color(if is_err {
-                                RolandTheme::METER_RED
-                            } else {
-                                RolandTheme::METER_GREEN
-                            }),
-                        );
-                    }
-                });
-            });
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), inner);
 }

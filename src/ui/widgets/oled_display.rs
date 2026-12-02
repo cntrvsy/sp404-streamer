@@ -1,20 +1,76 @@
 //! Authentic `128 × 64` SP-404MKII Monochrome OLED Display Simulator Widget.
 //!
-//! Renders a `MonoFrame` inside a recessed glass bezel with a 1px dot-matrix gap
-//! between pixels so users can preview exact 1-bit dithering before syncing to SD.
+//! Maps each `128 × 64` 1-bit pixel matrix deterministically onto a `64 × 16`
+//! Unicode Braille (`U+2800`) grid (`2 × 4` dots per terminal cell) inside a
+//! recessed dark glass bezel, with nearest-neighbor scaling on tiny terminals.
 
-use eframe::egui::{
-    self, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
-};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::block::Title;
+use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use crate::oled_studio::{MonoFrame, OLED_HEIGHT, OLED_WIDTH};
 use crate::ui::theme::RolandTheme;
+
+/// Ideal terminal dimensions for exact 1:1 `128 × 64` Braille dot mapping.
+pub const OLED_BRAILLE_COLS: usize = OLED_WIDTH / 2; // 64
+pub const OLED_BRAILLE_ROWS: usize = OLED_HEIGHT / 4; // 16
+
+const BRAILLE_DOT_BITS: [(usize, usize, u8); 8] = [
+    (0, 0, 0x01),
+    (0, 1, 0x02),
+    (0, 2, 0x04),
+    (1, 0, 0x08),
+    (1, 1, 0x10),
+    (1, 2, 0x20),
+    (0, 3, 0x40),
+    (1, 3, 0x80),
+];
+
+/// Converts a `2 × 4` block at Braille cell `(cx, cy)` (`0..64`, `0..16`) into its exact Unicode Braille char.
+pub fn sample_braille_cell(frame: &MonoFrame, cx: usize, cy: usize) -> char {
+    let mut mask = 0u8;
+    for &(dx, dy, bit) in &BRAILLE_DOT_BITS {
+        let px = cx * 2 + dx;
+        let py = cy * 4 + dy;
+        if px < OLED_WIDTH && py < OLED_HEIGHT && frame.get(px, py) {
+            mask |= bit;
+        }
+    }
+    char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ')
+}
+
+fn sample_braille_cell_scaled(
+    frame: &MonoFrame,
+    cx: usize,
+    cy: usize,
+    cols: usize,
+    rows: usize,
+) -> char {
+    if cols == OLED_BRAILLE_COLS && rows == OLED_BRAILLE_ROWS {
+        return sample_braille_cell(frame, cx, cy);
+    }
+    let total_px_w = (cols * 2).max(1);
+    let total_px_h = (rows * 4).max(1);
+    let mut mask = 0u8;
+    for &(dx, dy, bit) in &BRAILLE_DOT_BITS {
+        let px = ((cx * 2 + dx) * OLED_WIDTH) / total_px_w;
+        let py = ((cy * 4 + dy) * OLED_HEIGHT) / total_px_h;
+        if px < OLED_WIDTH && py < OLED_HEIGHT && frame.get(px, py) {
+            mask |= bit;
+        }
+    }
+    char::from_u32(0x2800 + u32::from(mask)).unwrap_or(' ')
+}
 
 pub struct OledDisplayWidget<'a> {
     frame: &'a MonoFrame,
     amber_tint: bool,
     frame_index: usize,
     total_frames: usize,
+    is_playing: bool,
 }
 
 impl<'a> OledDisplayWidget<'a> {
@@ -23,108 +79,120 @@ impl<'a> OledDisplayWidget<'a> {
         amber_tint: bool,
         frame_index: usize,
         total_frames: usize,
+        is_playing: bool,
     ) -> Self {
         Self {
             frame,
             amber_tint,
             frame_index,
             total_frames,
+            is_playing,
         }
     }
+}
 
-    pub fn show(self, ui: &mut Ui) -> Response {
-        let avail_w = ui.available_width();
-
-        // Size the 128×64 dot-matrix screen naturally based on available width
-        // On a 440-480px rack width, scale ~2.3 gives a generous 295×147 px screen
-        let scale_w = (avail_w - 32.0) / OLED_WIDTH as f32;
-        let scale = scale_w.clamp(1.8, 2.5);
-
-        let screen_w = OLED_WIDTH as f32 * scale;
-        let screen_h = OLED_HEIGHT as f32 * scale;
-        let bezel_h = screen_h + 34.0;
-
-        let (bezel_rect, response) =
-            ui.allocate_exact_size(Vec2::new(avail_w, bezel_h), Sense::click());
-
-        if !ui.is_rect_visible(bezel_rect) {
-            return response;
+impl Widget for OledDisplayWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.width < 4 || area.height < 3 {
+            return;
         }
 
-        let painter = ui.painter_at(bezel_rect);
+        let (play_text, play_color) = if self.is_playing {
+            (" ▶ PLAY ", RolandTheme::METER_GREEN)
+        } else {
+            (" ⏸ PAUSE ", RolandTheme::ACCENT_AMBER)
+        };
 
-        // 1. Outer recessed glass bezel
-        painter.rect_filled(
-            bezel_rect,
-            CornerRadius::same(6),
-            Color32::from_rgb(6, 7, 9),
-        );
-        painter.rect_stroke(
-            bezel_rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0, RolandTheme::BORDER_COLOR),
-            StrokeKind::Inside,
-        );
+        let bezel = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(RolandTheme::BORDER))
+            .style(Style::default().bg(RolandTheme::WELL_BG))
+            .title(
+                Title::from(Span::styled(
+                    " OLED 128×64 • 1-BIT BMP ",
+                    Style::default().fg(RolandTheme::TEXT_MUTED),
+                ))
+                .alignment(Alignment::Left),
+            )
+            .title(
+                Title::from(Span::styled(
+                    format!(
+                        " FRAME {:02}/{:02} ",
+                        self.frame_index + 1,
+                        self.total_frames
+                    ),
+                    Style::default()
+                        .fg(RolandTheme::ACCENT_AMBER)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Right),
+            )
+            .title_bottom(
+                Line::from(Span::styled(
+                    play_text,
+                    Style::default().fg(play_color).add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Right),
+            );
 
-        // 2. Top bezel telemetry strip
-        let header_y = bezel_rect.top() + 10.0;
-        painter.text(
-            Pos2::new(bezel_rect.left() + 10.0, header_y),
-            egui::Align2::LEFT_CENTER,
-            "OLED 128×64 • 1-BIT MONOCHROME BMP",
-            egui::FontId::monospace(8.5),
-            RolandTheme::TEXT_MUTED,
-        );
-        painter.text(
-            Pos2::new(bezel_rect.right() - 10.0, header_y),
-            egui::Align2::RIGHT_CENTER,
-            format!("FRAME {:02}/{:02}", self.frame_index + 1, self.total_frames),
-            egui::FontId::monospace(8.5),
-            RolandTheme::ACCENT_AMBER,
-        );
+        let inner = bezel.inner(area);
+        bezel.render(area, buf);
 
-        // 3. Active 128x64 pixel matrix area centered horizontally & vertically below header
-        let screen_left = bezel_rect.center().x - screen_w * 0.5;
-        let content_top = bezel_rect.top() + 18.0;
-        let content_h = (bezel_rect.height() - 22.0).max(screen_h);
-        let screen_top = content_top + (content_h - screen_h) * 0.5;
-        let screen_rect = Rect::from_min_size(
-            Pos2::new(screen_left, screen_top),
-            Vec2::new(screen_w, screen_h),
-        );
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
 
-        painter.rect_filled(screen_rect, CornerRadius::ZERO, Color32::BLACK);
+        let cols = (inner.width as usize).min(OLED_BRAILLE_COLS);
+        let rows = (inner.height as usize).min(OLED_BRAILLE_ROWS);
+
+        let offset_x = inner.x + ((inner.width as usize - cols) / 2) as u16;
+        let offset_y = inner.y + ((inner.height as usize - rows) / 2) as u16;
 
         let lit_color = if self.amber_tint {
             RolandTheme::ACCENT_AMBER
         } else {
-            Color32::from_rgb(242, 246, 252)
+            Color::Rgb(242, 246, 252)
         };
-        let unlit_dot = Color32::from_rgb(15, 17, 22);
-        let dot_size = (scale - 0.65).max(1.0);
+        let screen_bg = Color::Rgb(5, 6, 8);
+        let cell_style = Style::default().fg(lit_color).bg(screen_bg);
 
-        for y in 0..OLED_HEIGHT {
-            let py = screen_top + y as f32 * scale;
-            for x in 0..OLED_WIDTH {
-                let px = screen_left + x as f32 * scale;
-                let dot_rect =
-                    Rect::from_min_size(Pos2::new(px, py), Vec2::new(dot_size, dot_size));
-                if self.frame.get(x, y) {
-                    painter.rect_filled(dot_rect, CornerRadius::ZERO, lit_color);
-                } else if scale >= 2.2 {
-                    painter.rect_filled(dot_rect, CornerRadius::ZERO, unlit_dot);
+        for cy in 0..rows {
+            for cx in 0..cols {
+                let ch = sample_braille_cell_scaled(self.frame, cx, cy, cols, rows);
+                if let Some(cell) = buf.cell_mut((offset_x + cx as u16, offset_y + cy as u16)) {
+                    cell.set_char(ch).set_style(cell_style);
                 }
             }
         }
+    }
+}
 
-        // Subtle inner screen border
-        painter.rect_stroke(
-            screen_rect.expand(1.0),
-            CornerRadius::same(2),
-            Stroke::new(1.0, Color32::from_rgb(28, 32, 42)),
-            StrokeKind::Outside,
-        );
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        response
+    #[test]
+    fn test_braille_1to1_dot_mapping() {
+        let mut frame = MonoFrame::default();
+
+        // Empty cell -> U+2800 (blank braille pattern)
+        assert_eq!(sample_braille_cell(&frame, 0, 0), '\u{2800}');
+
+        // Top-left pixel (0, 0) -> dot 1 (bit 0x01)
+        frame.set(0, 0, true);
+        assert_eq!(sample_braille_cell(&frame, 0, 0), '\u{2801}');
+
+        // Bottom-right pixel of first cell (1, 3) -> dot 8 (bit 0x80)
+        frame.set(1, 3, true);
+        assert_eq!(sample_braille_cell(&frame, 0, 0), '\u{2881}');
+
+        // Adjacent cell (cx = 1, cy = 0 -> pixels x=2..3, y=0..3) full 2x4 block -> U+28FF
+        for dy in 0..4 {
+            for dx in 0..2 {
+                frame.set(2 + dx, dy, true);
+            }
+        }
+        assert_eq!(sample_braille_cell(&frame, 1, 0), '\u{28FF}');
     }
 }

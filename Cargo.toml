@@ -10,8 +10,8 @@ categories = ["multimedia::audio"]
 repository = "https://github.com/cntrvsy/sp404-streamer"
 
 [dependencies]
-eframe = "0.37.0"
-egui_extras = "0.37.0"
+ratatui = "0.28.1"
+crossterm = "0.28.1"
 libspa = "0.10.1"
 libspa-sys = "0.10.1"
 parking_lot = "0.13.0"
