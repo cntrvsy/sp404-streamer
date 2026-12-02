@@ -16,19 +16,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
-};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use tracing::info;
 
 use audio::{PipewireClient, SharedAudioState};
 use ui::Sp404TuiApp;
+use ui::terminal::TerminalGuard;
+use ui::theme::{ColorOverride, Theme};
 
 fn open_log_writer() -> Mutex<Box<dyn Write + Send>> {
     let log_path = std::env::var_os("XDG_STATE_HOME")
@@ -48,33 +41,6 @@ fn open_log_writer() -> Mutex<Box<dyn Write + Send>> {
         };
 
     Mutex::new(writer)
-}
-
-fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    if let Err(err) = execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste,
-        SetTitle("SP-404MKII Streamer")
-    ) {
-        let _ = disable_raw_mode();
-        return Err(err);
-    }
-    Terminal::new(CrosstermBackend::new(stdout))
-}
-
-fn restore_terminal() {
-    let mut stdout = io::stdout();
-    let _ = execute!(
-        stdout,
-        DisableBracketedPaste,
-        DisableMouseCapture,
-        LeaveAlternateScreen
-    );
-    let _ = disable_raw_mode();
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {
@@ -191,11 +157,16 @@ fn build_terminal_launch_args(term_bin: &str, exe: &Path) -> Vec<OsString> {
     }
 }
 
-fn launch_in_dedicated_terminal() -> io::Result<()> {
+fn launch_in_dedicated_terminal(color_override: ColorOverride) -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let term_path = find_terminal_binary()?;
     let term_str = term_path.to_string_lossy();
-    let args = build_terminal_launch_args(&term_str, &exe);
+    let mut args = build_terminal_launch_args(&term_str, &exe);
+    match color_override {
+        ColorOverride::ForceNoColor => args.push("--no-color".into()),
+        ColorOverride::ForceColor => args.push("--color".into()),
+        ColorOverride::Auto => {}
+    }
     Command::new(&term_path).args(&args).spawn()?;
     Ok(())
 }
@@ -209,6 +180,8 @@ fn print_help() {
          \x20 --window            Launch inside a dedicated floating terminal window (112x30)\n\
          \x20 --bind-parent-pid   Attach PipeWire APP_PROCESS_ID to the parent terminal window\n\
          \x20 --no-window         Force inline TUI startup even without a controlling TTY\n\
+         \x20 --no-color          Disable ANSI colors and render in high-contrast monochrome\n\
+         \x20 --color             Force TrueColor Roland palette regardless of NO_COLOR\n\
          \x20 -V, --version       Print version information\n\
          \x20 -h, --help          Print this help message",
         env!("CARGO_PKG_VERSION")
@@ -219,6 +192,7 @@ fn main() -> io::Result<()> {
     let mut wants_window = false;
     let mut no_window = false;
     let mut bind_parent_pid = false;
+    let mut color_override = ColorOverride::Auto;
 
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -233,6 +207,8 @@ fn main() -> io::Result<()> {
             "--window" => wants_window = true,
             "--no-window" => no_window = true,
             "--bind-parent-pid" => bind_parent_pid = true,
+            "--no-color" => color_override = ColorOverride::ForceNoColor,
+            "--color" => color_override = ColorOverride::ForceColor,
             other => {
                 eprintln!("Unknown argument: {other}\nRun with --help for usage.");
                 std::process::exit(2);
@@ -241,7 +217,7 @@ fn main() -> io::Result<()> {
     }
 
     if wants_window || (!io::stdin().is_terminal() && !no_window && !bind_parent_pid) {
-        return launch_in_dedicated_terminal();
+        return launch_in_dedicated_terminal(color_override);
     }
 
     // 1. Initialize file-backed logging so logs never corrupt the alternate screen
@@ -255,29 +231,20 @@ fn main() -> io::Result<()> {
         )
         .init();
 
+    let theme = Theme::resolve(color_override);
     info!(
-        "Starting SP-404MKII Streamer TUI (bind_parent_pid={})...",
-        bind_parent_pid
+        "Starting SP-404MKII Streamer TUI (bind_parent_pid={}, color_mode={:?})...",
+        bind_parent_pid, theme.mode
     );
 
-    // 2. Install panic hook before entering raw mode so terminal is always restored cleanly
-    let previous_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        restore_terminal();
-        previous_hook(panic_info);
-    }));
-
-    // 3. Initialize shared audio state & PipeWire engine threads
+    // 2. Initialize shared audio state & PipeWire engine threads
     let audio_state = SharedAudioState::new();
     let (command_tx, preview_player) = PipewireClient::start(&audio_state, bind_parent_pid);
 
-    // 4. Enter alternate screen & launch Ratatui event loop
-    let mut terminal = setup_terminal()?;
-    let mut app = Sp404TuiApp::new(audio_state, command_tx, preview_player);
-    let run_result = app.run(&mut terminal);
-
-    restore_terminal();
-    run_result
+    // 3. Enter scoped alternate screen & run Ratatui TEA event loop
+    let mut guard = TerminalGuard::enter()?;
+    let mut app = Sp404TuiApp::new(audio_state, command_tx, preview_player, theme);
+    app.run(&mut guard)
 }
 
 #[cfg(test)]

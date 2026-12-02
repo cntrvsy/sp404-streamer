@@ -1,28 +1,27 @@
-//! OLED Screen Studio TUI view (`128 × 64` 1-bit Startup & Screensaver Animator).
+//! OLED Screen Studio TUI state & pure renderer (`128 × 64` 1-bit Animator).
 //!
 //! Renders animated GIFs, images, or built-in procedural presets on an exact
 //! `64 × 16` Unicode Braille `128 × 64` simulator, provides real-time 1-bit dithering,
-//! and writes hardware-compliant BMP packs directly to `EXPORT/PROJECT/PROJECT_XX/PICTURE/`.
+//! and delegates file dialogs, clipboard paste, and SD BMP writes to `UiWorker`.
 
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 use strum::IntoEnumIterator;
 
 use crate::oled_studio::{
-    DemoPreset, DitherMode, GrayFrame, MAX_SCREENSAVER_FRAMES, MonoFrame, OledAdjustments,
-    OledExportTarget, dither_frame, export_oled_pack_to_dir, generate_demo_preset,
-    image_to_gray_frame, load_frames_from_path,
+    DemoPreset, DitherMode, GrayFrame, MonoFrame, OledAdjustments, OledExportTarget, dither_frame,
+    generate_demo_preset,
 };
 use crate::sample_crate::model::SdCardInfo;
 use crate::ui::app::HitAreas;
-use crate::ui::theme::RolandTheme;
+use crate::ui::theme::{Theme, sanitize_display};
 use crate::ui::widgets::OledDisplayWidget;
+use crate::ui::worker::UiEffect;
 
 pub struct ScreenStudioState {
     pub source_label: String,
@@ -38,7 +37,6 @@ pub struct ScreenStudioState {
     pub last_frame_step: Instant,
     pub amber_preview: bool,
     pub status_message: Option<(String, bool)>,
-    pub show_hardware_guide: bool,
 }
 
 impl Default for ScreenStudioState {
@@ -65,7 +63,6 @@ impl Default for ScreenStudioState {
             last_frame_step: Instant::now(),
             amber_preview: false,
             status_message: None,
-            show_hardware_guide: false,
         }
     }
 }
@@ -100,75 +97,18 @@ impl ScreenStudioState {
         self.load_preset(next);
     }
 
-    pub fn load_file(&mut self, path: &Path) {
-        match load_frames_from_path(path) {
-            Ok(frames) => {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
-                self.source_label = name.to_string();
-                self.gray_frames = frames;
-                self.current_frame = 0;
-                self.redither_all();
-                self.status_message = Some((
-                    format!("Loaded {} ({} frames)", name, self.mono_frames.len()),
-                    false,
-                ));
-            }
-            Err(e) => {
-                self.status_message = Some((format!("Failed to decode image: {e}"), true));
-            }
-        }
-    }
-
-    pub fn open_load_image_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Load Image or Animated GIF for SP-404MKII OLED")
-            .add_filter(
-                "Animations & Images",
-                &["gif", "png", "jpg", "jpeg", "webp", "bmp"],
-            )
-            .pick_file()
-        {
-            self.load_file(&path);
-        }
-    }
-
-    pub fn paste_from_clipboard(&mut self) {
-        let Ok(mut clipboard) = arboard::Clipboard::new() else {
-            self.status_message = Some(("Clipboard unavailable on this session".to_string(), true));
-            return;
-        };
-
-        // 1. Try raw RGBA image data from clipboard
-        if let Ok(img_data) = clipboard.get_image()
-            && let Some(rgba) = image::RgbaImage::from_raw(
-                img_data.width as u32,
-                img_data.height as u32,
-                img_data.bytes.into_owned(),
-            )
-        {
-            let dyn_img = image::DynamicImage::ImageRgba8(rgba);
-            let frame = image_to_gray_frame(&dyn_img);
-            self.gray_frames = vec![frame; MAX_SCREENSAVER_FRAMES];
-            self.source_label = "Clipboard Image".to_string();
-            self.current_frame = 0;
-            self.redither_all();
-            self.status_message = Some(("Loaded image from clipboard (128×64)".to_string(), false));
-            return;
-        }
-
-        // 2. Try file path text from clipboard
-        if let Ok(text) = clipboard.get_text() {
-            let trimmed = text.trim().trim_start_matches("file://");
-            let path = PathBuf::from(trimmed);
-            if path.is_file() {
-                self.load_file(&path);
-                return;
-            }
-        }
-
+    pub fn apply_loaded_source(&mut self, source_label: String, gray_frames: Vec<GrayFrame>) {
+        self.source_label = source_label;
+        self.gray_frames = gray_frames;
+        self.current_frame = 0;
+        self.redither_all();
         self.status_message = Some((
-            "No image or valid file path found in clipboard".to_string(),
-            true,
+            format!(
+                "Loaded {} ({} frames)",
+                self.source_label,
+                self.mono_frames.len()
+            ),
+            false,
         ));
     }
 
@@ -210,19 +150,17 @@ impl ScreenStudioState {
 
     pub fn cycle_fps_up(&mut self) {
         const STEPS: &[u32] = &[4, 6, 8, 10, 12, 16];
-        let next = STEPS.iter().copied().find(|&f| f > self.fps).unwrap_or(16);
-        self.fps = next;
+        self.fps = STEPS.iter().copied().find(|&f| f > self.fps).unwrap_or(16);
     }
 
     pub fn cycle_fps_down(&mut self) {
         const STEPS: &[u32] = &[4, 6, 8, 10, 12, 16];
-        let prev = STEPS
+        self.fps = STEPS
             .iter()
             .rev()
             .copied()
             .find(|&f| f < self.fps)
             .unwrap_or(4);
-        self.fps = prev;
     }
 
     pub fn cycle_dither_mode(&mut self) {
@@ -271,51 +209,28 @@ impl ScreenStudioState {
         self.target_project_name = format!("PROJECT_{next:02}");
     }
 
-    pub fn sync_to_sd(&mut self, detected_sd: Option<&SdCardInfo>) {
+    pub fn build_sd_sync_effect(&mut self, detected_sd: Option<&SdCardInfo>) -> Option<UiEffect> {
         let Some(sd) = detected_sd else {
             self.status_message = Some(("No SD card mounted to sync OLED pack".to_string(), true));
-            return;
+            return None;
         };
         if sd.is_read_only {
             self.status_message =
                 Some(("SD card is read-only (check lock switch)".to_string(), true));
-            return;
+            return None;
         }
-        let picture_dir = sd.project_picture_dir(&self.target_project_name);
-        match export_oled_pack_to_dir(&self.mono_frames, &picture_dir, self.export_target) {
-            Ok(files) => {
-                self.status_message = Some((
-                    format!(
-                        "Synced {} BMPs to {}/PICTURE/ (Re-import project on SP-404)",
-                        files.len(),
-                        self.target_project_name
-                    ),
-                    false,
-                ));
-                self.show_hardware_guide = true;
-            }
-            Err(e) => {
-                self.status_message = Some((format!("SD Sync error: {e}"), true));
-            }
-        }
+        Some(UiEffect::SyncOledToSd {
+            frames: self.mono_frames.clone(),
+            picture_dir: sd.project_picture_dir(&self.target_project_name),
+            target: self.export_target,
+            project_name: self.target_project_name.clone(),
+        })
     }
 
-    pub fn open_export_folder_dialog(&mut self) {
-        if let Some(folder) = rfd::FileDialog::new()
-            .set_title("Export SP-404MKII 1-Bit BMP Pack to Folder")
-            .pick_folder()
-        {
-            match export_oled_pack_to_dir(&self.mono_frames, &folder, self.export_target) {
-                Ok(files) => {
-                    self.status_message = Some((
-                        format!("Exported {} BMPs to {}", files.len(), folder.display()),
-                        false,
-                    ));
-                }
-                Err(e) => {
-                    self.status_message = Some((format!("Export error: {e}"), true));
-                }
-            }
+    pub fn build_folder_export_effect(&self) -> UiEffect {
+        UiEffect::ExportOledToFolder {
+            frames: self.mono_frames.clone(),
+            target: self.export_target,
         }
     }
 }
@@ -339,27 +254,34 @@ fn render_slider_bar(value_norm: f32, width: usize) -> String {
     s
 }
 
+/// Pure render function for OLED Studio with Wide / Medium / Narrow responsive breakpoints.
 pub fn render_screen_view(
     frame: &mut Frame,
     area: Rect,
     state: &ScreenStudioState,
     detected_sd: Option<&SdCardInfo>,
+    theme: &Theme,
     hit_areas: &mut HitAreas,
 ) {
     hit_areas.oled_bezel = None;
+    if area.width < 12 || area.height < 6 {
+        return;
+    }
 
     if area.width >= 108 {
+        // Wide: Side-by-side (68 cols exact 64x16 Braille OLED + controls)
         let cols = Layout::horizontal([Constraint::Length(68), Constraint::Fill(1)]).split(area);
         let left_rows =
             Layout::vertical([Constraint::Length(18), Constraint::Fill(1)]).split(cols[0]);
         let right_rows =
             Layout::vertical([Constraint::Length(10), Constraint::Fill(1)]).split(cols[1]);
 
-        render_oled_bezel(frame, left_rows[0], state, hit_areas);
-        render_transport_card(frame, left_rows[1], state);
-        render_dither_card(frame, right_rows[0], state);
-        render_sync_card(frame, right_rows[1], state, detected_sd);
-    } else {
+        render_oled_bezel(frame, left_rows[0], state, theme, hit_areas);
+        render_transport_card(frame, left_rows[1], state, theme);
+        render_dither_card(frame, right_rows[0], state, theme);
+        render_sync_card(frame, right_rows[1], state, detected_sd, theme);
+    } else if area.width >= 72 {
+        // Medium: Stacked OLED + Transport over 2-column Dither/Sync
         let top_h = 22.min(area.height.saturating_sub(11).max(10));
         let v_split =
             Layout::vertical([Constraint::Length(top_h), Constraint::Fill(1)]).split(area);
@@ -369,14 +291,25 @@ pub fn render_screen_view(
             Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
                 .split(v_split[1]);
 
-        render_oled_bezel(frame, top_rows[0], state, hit_areas);
-        render_transport_card(frame, top_rows[1], state);
-        render_dither_card(frame, bottom_cols[0], state);
-        render_sync_card(frame, bottom_cols[1], state, detected_sd);
-    }
+        render_oled_bezel(frame, top_rows[0], state, theme, hit_areas);
+        render_transport_card(frame, top_rows[1], state, theme);
+        render_dither_card(frame, bottom_cols[0], state, theme);
+        render_sync_card(frame, bottom_cols[1], state, detected_sd, theme);
+    } else {
+        // Narrow: Vertical stack keeping OLED + essential controls usable
+        let oled_h = 10.min(area.height.saturating_sub(12).max(5));
+        let v_split = Layout::vertical([
+            Constraint::Length(oled_h),
+            Constraint::Length(4),
+            Constraint::Length(6),
+            Constraint::Fill(1),
+        ])
+        .split(area);
 
-    if state.show_hardware_guide {
-        render_hardware_guide_modal(frame, area);
+        render_oled_bezel(frame, v_split[0], state, theme, hit_areas);
+        render_transport_card(frame, v_split[1], state, theme);
+        render_dither_card(frame, v_split[2], state, theme);
+        render_sync_card(frame, v_split[3], state, detected_sd, theme);
     }
 }
 
@@ -384,6 +317,7 @@ fn render_oled_bezel(
     frame: &mut Frame,
     area: Rect,
     state: &ScreenStudioState,
+    theme: &Theme,
     hit_areas: &mut HitAreas,
 ) {
     hit_areas.oled_bezel = Some(area);
@@ -395,14 +329,16 @@ fn render_oled_bezel(
                 state.current_frame,
                 state.mono_frames.len(),
                 state.is_playing,
+                false,
+                theme,
             ),
             area,
         );
     }
 }
 
-fn render_transport_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState) {
-    let block = RolandTheme::rack_block("TRANSPORT & INGEST", false);
+fn render_transport_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState, theme: &Theme) {
+    let block = theme.rack_block("TRANSPORT & INGEST", false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -423,30 +359,30 @@ fn render_transport_card(frame: &mut Frame, area: Rect, state: &ScreenStudioStat
     .split(inner);
 
     let (tint_label, tint_col) = if state.amber_preview {
-        ("Amber", RolandTheme::ACCENT_AMBER)
+        ("Amber", theme.accent_alt)
     } else {
-        ("White", RolandTheme::TEXT_PRIMARY)
+        ("White", theme.fg)
     };
 
     if rows[0].height > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                RolandTheme::key_span("Space"),
-                RolandTheme::label_span(if state.is_playing {
+                theme.key_span("Space"),
+                theme.label_span(if state.is_playing {
                     " Pause  "
                 } else {
                     " Play   "
                 }),
-                RolandTheme::key_span("←/→"),
-                RolandTheme::label_span(" Step  "),
-                Span::styled(scrub_bar, Style::default().fg(RolandTheme::ACCENT_ORANGE)),
+                theme.key_span("←/→"),
+                theme.label_span(" Step  "),
+                Span::styled(scrub_bar, Style::default().fg(theme.accent)),
                 Span::raw(" "),
-                RolandTheme::key_span("[/]"),
+                theme.key_span("[/]"),
                 Span::styled(
                     format!(" {} FPS  ", state.fps),
-                    Style::default().fg(RolandTheme::TEXT_PRIMARY),
+                    Style::default().fg(theme.fg),
                 ),
-                RolandTheme::key_span("t"),
+                theme.key_span("t"),
                 Span::styled(format!(" {tint_label}"), Style::default().fg(tint_col)),
             ])),
             rows[0],
@@ -456,20 +392,18 @@ fn render_transport_card(frame: &mut Frame, area: Rect, state: &ScreenStudioStat
     if rows[1].height > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("SOURCE: ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled("SOURCE: ", Style::default().fg(theme.fg_muted)),
                 Span::styled(
-                    &state.source_label,
-                    Style::default()
-                        .fg(RolandTheme::TEXT_PRIMARY)
-                        .add_modifier(Modifier::BOLD),
+                    sanitize_display(&state.source_label),
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("   "),
-                RolandTheme::key_span("o"),
-                RolandTheme::label_span(" Load  "),
-                RolandTheme::key_span("p"),
-                RolandTheme::label_span(" Paste  "),
-                RolandTheme::key_span("d"),
-                RolandTheme::label_span(" Preset"),
+                theme.key_span("o"),
+                theme.label_span(" Load  "),
+                theme.key_span("p"),
+                theme.label_span(" Paste  "),
+                theme.key_span("d"),
+                theme.label_span(" Preset"),
             ])),
             rows[1],
         );
@@ -479,15 +413,15 @@ fn render_transport_card(frame: &mut Frame, area: Rect, state: &ScreenStudioStat
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(
                 "Tip: Drop any .gif/.png/.jpg onto terminal or click OLED bezel to Play/Pause",
-                Style::default().fg(RolandTheme::TEXT_MUTED),
+                Style::default().fg(theme.fg_muted),
             )])),
             rows[2],
         );
     }
 }
 
-fn render_dither_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState) {
-    let block = RolandTheme::rack_block("1. DITHER ENGINE", false);
+fn render_dither_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState, theme: &Theme) {
+    let block = theme.rack_block("1. DITHER ENGINE", false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -503,15 +437,13 @@ fn render_dither_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState) 
     if rows[0].height > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("MODE:   ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled("MODE:   ", Style::default().fg(theme.fg_muted)),
                 Span::styled(
                     state.adjustments.dither_mode.to_string(),
-                    Style::default()
-                        .fg(RolandTheme::ACCENT_CYAN)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.info).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
-                RolandTheme::key_span("m"),
+                theme.key_span("m"),
             ])),
             rows[0],
         );
@@ -522,18 +454,16 @@ fn render_dither_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState) 
         let bar_w = (inner.width as usize).saturating_sub(24).clamp(6, 20);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("THRESH: ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled("THRESH: ", Style::default().fg(theme.fg_muted)),
                 Span::styled(
                     render_slider_bar(norm, bar_w),
-                    Style::default().fg(RolandTheme::ACCENT_ORANGE),
+                    Style::default().fg(theme.accent),
                 ),
                 Span::styled(
                     format!(" {:>3} ", state.adjustments.threshold),
-                    Style::default()
-                        .fg(RolandTheme::TEXT_PRIMARY)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
                 ),
-                RolandTheme::key_span("-/+"),
+                theme.key_span("-/+"),
             ])),
             rows[1],
         );
@@ -544,18 +474,16 @@ fn render_dither_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState) 
         let bar_w = (inner.width as usize).saturating_sub(25).clamp(6, 20);
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("CONTR:  ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled("CONTR:  ", Style::default().fg(theme.fg_muted)),
                 Span::styled(
                     render_slider_bar(norm, bar_w),
-                    Style::default().fg(RolandTheme::ACCENT_AMBER),
+                    Style::default().fg(theme.accent_alt),
                 ),
                 Span::styled(
                     format!(" {:+.2} ", state.adjustments.contrast),
-                    Style::default()
-                        .fg(RolandTheme::TEXT_PRIMARY)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
                 ),
-                RolandTheme::key_span(",/."),
+                theme.key_span(",/."),
             ])),
             rows[2],
         );
@@ -563,22 +491,22 @@ fn render_dither_card(frame: &mut Frame, area: Rect, state: &ScreenStudioState) 
 
     if rows[3].height > 0 {
         let (inv_txt, inv_col) = if state.adjustments.invert {
-            ("[ON] ", RolandTheme::ACCENT_ORANGE)
+            ("[ON] ", theme.accent)
         } else {
-            ("[OFF]", RolandTheme::TEXT_MUTED)
+            ("[OFF]", theme.fg_muted)
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("INVERT: ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled("INVERT: ", Style::default().fg(theme.fg_muted)),
                 Span::styled(
                     inv_txt,
                     Style::default().fg(inv_col).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
-                RolandTheme::key_span("i"),
-                RolandTheme::label_span(" Invert  "),
-                RolandTheme::key_span("0"),
-                RolandTheme::label_span(" Reset"),
+                theme.key_span("i"),
+                theme.label_span(" Invert  "),
+                theme.key_span("0"),
+                theme.label_span(" Reset"),
             ])),
             rows[3],
         );
@@ -590,8 +518,9 @@ fn render_sync_card(
     area: Rect,
     state: &ScreenStudioState,
     detected_sd: Option<&SdCardInfo>,
+    theme: &Theme,
 ) {
-    let block = RolandTheme::rack_block("2. SD PROJECT SYNC", true);
+    let block = theme.rack_block("2. SD PROJECT SYNC", true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -606,30 +535,28 @@ fn render_sync_card(
 
     let (sd_badge, sd_badge_col) = if let Some(sd) = detected_sd {
         if sd.is_read_only {
-            ("[LOCKED]", RolandTheme::METER_RED)
+            ("[LOCKED]", theme.err)
         } else if sd.exported_projects.contains(&state.target_project_name) {
-            ("[ON SD]", RolandTheme::METER_GREEN)
+            ("[ON SD]", theme.ok)
         } else {
-            ("[NEW]", RolandTheme::ACCENT_AMBER)
+            ("[NEW]", theme.warn)
         }
     } else {
-        ("[NO SD]", RolandTheme::TEXT_MUTED)
+        ("[NO SD]", theme.fg_muted)
     };
 
     if rows[0].height > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("SLOT:   ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled("SLOT:   ", Style::default().fg(theme.fg_muted)),
                 Span::styled(
-                    &state.target_project_name,
-                    Style::default()
-                        .fg(RolandTheme::TEXT_PRIMARY)
-                        .add_modifier(Modifier::BOLD),
+                    sanitize_display(&state.target_project_name),
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
                 Span::styled(sd_badge, Style::default().fg(sd_badge_col)),
                 Span::raw(" "),
-                RolandTheme::key_span("s/S"),
+                theme.key_span("s/S"),
             ])),
             rows[0],
         );
@@ -638,13 +565,13 @@ fn render_sync_card(
     if rows[1].height > 0 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("PACK:   ", Style::default().fg(RolandTheme::TEXT_MUTED)),
+                Span::styled("PACK:   ", Style::default().fg(theme.fg_muted)),
                 Span::styled(
                     state.export_target.to_string(),
-                    Style::default().fg(RolandTheme::ACCENT_CYAN),
+                    Style::default().fg(theme.info),
                 ),
                 Span::raw(" "),
-                RolandTheme::key_span("k"),
+                theme.key_span("k"),
             ])),
             rows[1],
         );
@@ -653,23 +580,18 @@ fn render_sync_card(
     let sd_ready = detected_sd.is_some_and(|sd| !sd.is_read_only);
     if rows[2].height > 0 {
         let sync_style = if sd_ready {
-            Style::default()
-                .fg(RolandTheme::TEXT_ON_ACCENT)
-                .bg(RolandTheme::ACCENT_ORANGE)
-                .add_modifier(Modifier::BOLD)
+            theme.active_pill_style()
         } else {
-            Style::default()
-                .fg(RolandTheme::TEXT_MUTED)
-                .bg(RolandTheme::WELL_BG)
+            Style::default().fg(theme.fg_muted).bg(theme.well)
         };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(" [w / Enter] SYNC TO SD PROJECT ", sync_style),
                 Span::raw("  "),
-                RolandTheme::key_span("f"),
-                RolandTheme::label_span(" Folder  "),
-                RolandTheme::key_span("g"),
-                RolandTheme::label_span(" Steps"),
+                theme.key_span("f"),
+                theme.label_span(" Folder  "),
+                theme.key_span("g"),
+                theme.label_span(" Steps"),
             ])),
             rows[2],
         );
@@ -680,76 +602,10 @@ fn render_sync_card(
     {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                msg,
-                Style::default().fg(if is_err {
-                    RolandTheme::METER_RED
-                } else {
-                    RolandTheme::METER_GREEN
-                }),
+                sanitize_display(msg),
+                Style::default().fg(if is_err { theme.err } else { theme.ok }),
             ))),
             rows[3],
         );
     }
-}
-
-fn render_hardware_guide_modal(frame: &mut Frame, area: Rect) {
-    let w = 68.min(area.width.saturating_sub(4)).max(24);
-    let h = 9.min(area.height.saturating_sub(2)).max(6);
-    let popup = Rect {
-        x: area.x + (area.width.saturating_sub(w)) / 2,
-        y: area.y + (area.height.saturating_sub(h)) / 2,
-        width: w,
-        height: h,
-    };
-
-    frame.render_widget(Clear, popup);
-    let block = RolandTheme::rack_block("SP-404MKII HARDWARE IMPORT STEPS", true);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
-    let text = vec![
-        Line::from(vec![
-            Span::styled(
-                "1. ",
-                Style::default()
-                    .fg(RolandTheme::ACCENT_AMBER)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("On SP-404MKII: SHIFT + PAD 14 -> EXPORT -> PROJECT to SD card."),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "2. ",
-                Style::default()
-                    .fg(RolandTheme::ACCENT_AMBER)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("Press [w / Enter] in OLED Studio to write 1-bit BMPs into PICTURE/."),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "3. ",
-                Style::default()
-                    .fg(RolandTheme::ACCENT_AMBER)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("On SP-404MKII: SHIFT + PAD 13 (UTILITY) -> SYSTEM -> Screen Saver: Custom."),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                "4. ",
-                Style::default()
-                    .fg(RolandTheme::ACCENT_AMBER)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("Then SHIFT + PAD 14 -> IMPORT -> PROJECT to load your animation."),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            RolandTheme::key_span("g / Esc"),
-            RolandTheme::label_span(" Close steps guide"),
-        ]),
-    ];
-
-    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), inner);
 }

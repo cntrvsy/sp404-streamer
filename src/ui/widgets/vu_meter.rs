@@ -1,29 +1,40 @@
 //! Roland SP-404 styled stereo VU meter widget for Ratatui.
 //!
 //! Renders real-time audio levels and peak-hold needles along a -60 dBFS to 0 dBFS track,
-//! transitioning from green to Roland amber (-12 dB) to Roland red (-3 dB) with clip indicators.
+//! or an explicit `NO USB SIGNAL` state when disconnected, with monochrome legibility.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 
-use crate::ui::theme::RolandTheme;
+use crate::ui::theme::{ColorMode, Theme};
 
 pub struct VuMeterWidget<'a> {
     channel_label: &'a str,
     level_db: f32,
     peak_hold_db: f32,
     is_clipped: bool,
+    connected: bool,
+    theme: &'a Theme,
 }
 
 impl<'a> VuMeterWidget<'a> {
-    pub fn new(channel_label: &'a str, level_db: f32, peak_hold_db: f32, is_clipped: bool) -> Self {
+    pub fn new(
+        channel_label: &'a str,
+        level_db: f32,
+        peak_hold_db: f32,
+        is_clipped: bool,
+        connected: bool,
+        theme: &'a Theme,
+    ) -> Self {
         Self {
             channel_label,
             level_db,
             peak_hold_db,
             is_clipped,
+            connected,
+            theme,
         }
     }
 
@@ -48,6 +59,7 @@ impl Widget for VuMeterWidget<'_> {
 
         let y = area.y;
         let x0 = area.x;
+        let mono = self.theme.mode == ColorMode::Monochrome;
 
         // 1. Channel badge: [L] / [R] (3 cols) + space (1 col)
         let badge = format!("[{}]", self.channel_label);
@@ -56,67 +68,95 @@ impl Widget for VuMeterWidget<'_> {
             y,
             &badge,
             Style::default()
-                .fg(RolandTheme::TEXT_PRIMARY)
-                .bg(RolandTheme::WELL_BG)
+                .fg(self.theme.fg)
+                .bg(self.theme.well)
                 .add_modifier(Modifier::BOLD),
         );
 
-        // Right section: " CLIP " + dB readout -> 1(sp) + 4(CLIP) + 1(sp) + 8(readout) = 14 cols
-        // Left section: 3([L]) + 1(sp) = 4 cols => total fixed = 18 cols
         let bar_start = x0 + 4;
         let bar_w = area.width.saturating_sub(18) as usize;
 
         if bar_w > 0 {
-            let peak_norm = Self::db_to_norm(self.peak_hold_db);
-            let peak_idx = ((peak_norm * bar_w as f32).floor() as usize).min(bar_w - 1);
-            let show_peak = self.peak_hold_db > -59.5;
+            if !self.connected {
+                let offline_char = if mono { "·" } else { "─" };
+                for i in 0..bar_w {
+                    buf.set_string(
+                        bar_start + i as u16,
+                        y,
+                        offline_char,
+                        Style::default()
+                            .fg(self.theme.meter_off)
+                            .bg(self.theme.well),
+                    );
+                }
+                let msg = " NO USB SIGNAL ";
+                if bar_w >= msg.len() {
+                    let msg_x = bar_start + ((bar_w - msg.len()) / 2) as u16;
+                    buf.set_string(
+                        msg_x,
+                        y,
+                        msg,
+                        Style::default()
+                            .fg(self.theme.fg_muted)
+                            .bg(self.theme.well)
+                            .add_modifier(Modifier::DIM),
+                    );
+                }
+            } else {
+                let peak_norm = Self::db_to_norm(self.peak_hold_db);
+                let peak_idx = ((peak_norm * bar_w as f32).floor() as usize).min(bar_w - 1);
+                let show_peak = self.peak_hold_db > -59.5;
 
-            for i in 0..bar_w {
-                let seg_norm = (i as f32 + 0.5) / (bar_w as f32);
-                let seg_db = -60.0 + seg_norm * 60.0;
-                let cx = bar_start + i as u16;
+                let lit_glyph = if mono { "█" } else { "▰" };
+                let off_glyph = if mono { "·" } else { "▱" };
 
-                let zone_color = if seg_db >= -3.0 {
-                    RolandTheme::METER_RED
-                } else if seg_db >= -12.0 {
-                    RolandTheme::METER_AMBER
-                } else {
-                    RolandTheme::METER_GREEN
-                };
+                for i in 0..bar_w {
+                    let seg_norm = (i as f32 + 0.5) / (bar_w as f32);
+                    let seg_db = -60.0 + seg_norm * 60.0;
+                    let cx = bar_start + i as u16;
 
-                if show_peak && i == peak_idx {
-                    let needle_color = if self.peak_hold_db >= -3.0 {
-                        RolandTheme::METER_RED
-                    } else if self.peak_hold_db >= -12.0 {
-                        RolandTheme::METER_AMBER
+                    let zone_color = if seg_db >= -3.0 {
+                        self.theme.err
+                    } else if seg_db >= -12.0 {
+                        self.theme.warn
                     } else {
-                        RolandTheme::TEXT_PRIMARY
+                        self.theme.ok
                     };
-                    buf.set_string(
-                        cx,
-                        y,
-                        "┃",
-                        Style::default()
-                            .fg(needle_color)
-                            .bg(RolandTheme::WELL_BG)
-                            .add_modifier(Modifier::BOLD),
-                    );
-                } else if seg_db <= self.level_db {
-                    buf.set_string(
-                        cx,
-                        y,
-                        "▰",
-                        Style::default().fg(zone_color).bg(RolandTheme::WELL_BG),
-                    );
-                } else {
-                    buf.set_string(
-                        cx,
-                        y,
-                        "▱",
-                        Style::default()
-                            .fg(RolandTheme::METER_OFF)
-                            .bg(RolandTheme::WELL_BG),
-                    );
+
+                    if show_peak && i == peak_idx {
+                        let needle_color = if self.peak_hold_db >= -3.0 {
+                            self.theme.err
+                        } else if self.peak_hold_db >= -12.0 {
+                            self.theme.warn
+                        } else {
+                            self.theme.fg
+                        };
+                        buf.set_string(
+                            cx,
+                            y,
+                            "┃",
+                            Style::default()
+                                .fg(needle_color)
+                                .bg(self.theme.well)
+                                .add_modifier(Modifier::BOLD),
+                        );
+                    } else if seg_db <= self.level_db {
+                        buf.set_string(
+                            cx,
+                            y,
+                            lit_glyph,
+                            Style::default().fg(zone_color).bg(self.theme.well),
+                        );
+                    } else {
+                        buf.set_string(
+                            cx,
+                            y,
+                            off_glyph,
+                            Style::default()
+                                .fg(self.theme.meter_off)
+                                .bg(self.theme.well),
+                        );
+                    }
                 }
             }
         }
@@ -125,44 +165,62 @@ impl Widget for VuMeterWidget<'_> {
 
         // 2. CLIP badge (4 cols)
         let clip_style = if self.is_clipped {
-            Style::default()
-                .fg(RolandTheme::TEXT_ON_ACCENT)
-                .bg(RolandTheme::METER_RED)
-                .add_modifier(Modifier::BOLD)
+            if mono {
+                Style::default()
+                    .fg(self.theme.fg_on_accent)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(self.theme.fg_on_accent)
+                    .bg(self.theme.err)
+                    .add_modifier(Modifier::BOLD)
+            }
         } else {
             Style::default()
-                .fg(RolandTheme::METER_OFF)
-                .bg(RolandTheme::WELL_BG)
+                .fg(self.theme.meter_off)
+                .bg(self.theme.well)
         };
         buf.set_string(right_x, y, "CLIP", clip_style);
 
         // 3. Right-aligned dBFS readout (8 cols)
-        let db_str = if self.level_db <= -59.5 {
+        let db_str = if !self.connected {
+            "     N/A".to_string()
+        } else if self.level_db <= -59.5 {
             "  -∞ dB".to_string()
         } else {
             format!("{:+.1} dB", self.level_db)
         };
         let readout = format!("{db_str:>8}");
-        let readout_color = if self.is_clipped {
-            RolandTheme::METER_RED
+        let readout_color = if !self.connected {
+            self.theme.fg_muted
+        } else if self.is_clipped {
+            self.theme.err
         } else if self.level_db >= -12.0 {
-            RolandTheme::METER_AMBER
+            self.theme.warn
         } else {
-            RolandTheme::TEXT_SECONDARY
+            self.theme.fg_secondary
         };
         buf.set_string(
             right_x + 5,
             y,
             &readout,
-            Style::default().fg(readout_color).bg(RolandTheme::PANEL_BG),
+            Style::default().fg(readout_color).bg(self.theme.surface),
         );
     }
 }
 
 /// Decibel scale tick bar aligned directly under `VuMeterWidget`.
-pub struct VuScaleWidget;
+pub struct VuScaleWidget<'a> {
+    theme: &'a Theme,
+}
 
-impl Widget for VuScaleWidget {
+impl<'a> VuScaleWidget<'a> {
+    pub const fn new(theme: &'a Theme) -> Self {
+        Self { theme }
+    }
+}
+
+impl Widget for VuScaleWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         if area.height == 0 || area.width < 22 {
             return;
@@ -198,18 +256,18 @@ impl Widget for VuScaleWidget {
             }
 
             let color = if db >= 0.0 {
-                RolandTheme::METER_RED
+                self.theme.err
             } else if db >= -12.0 {
-                RolandTheme::METER_AMBER
+                self.theme.warn
             } else {
-                RolandTheme::TEXT_MUTED
+                self.theme.fg_muted
             };
 
             buf.set_string(
                 pos,
                 area.y,
                 label,
-                Style::default().fg(color).bg(RolandTheme::PANEL_BG),
+                Style::default().fg(color).bg(self.theme.surface),
             );
             last_end = pos + len + 1;
         }

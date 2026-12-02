@@ -2,7 +2,7 @@
 //!
 //! Maps each `128 × 64` 1-bit pixel matrix deterministically onto a `64 × 16`
 //! Unicode Braille (`U+2800`) grid (`2 × 4` dots per terminal cell) inside a
-//! recessed dark glass bezel, with nearest-neighbor scaling on tiny terminals.
+//! recessed bezel, with nearest-neighbor scaling on compact terminals.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Rect};
@@ -12,7 +12,7 @@ use ratatui::widgets::block::Title;
 use ratatui::widgets::{Block, BorderType, Borders, Widget};
 
 use crate::oled_studio::{MonoFrame, OLED_HEIGHT, OLED_WIDTH};
-use crate::ui::theme::RolandTheme;
+use crate::ui::theme::{ColorMode, Theme};
 
 /// Ideal terminal dimensions for exact 1:1 `128 × 64` Braille dot mapping.
 pub const OLED_BRAILLE_COLS: usize = OLED_WIDTH / 2; // 64
@@ -71,6 +71,8 @@ pub struct OledDisplayWidget<'a> {
     frame_index: usize,
     total_frames: usize,
     is_playing: bool,
+    focused: bool,
+    theme: &'a Theme,
 }
 
 impl<'a> OledDisplayWidget<'a> {
@@ -80,6 +82,8 @@ impl<'a> OledDisplayWidget<'a> {
         frame_index: usize,
         total_frames: usize,
         is_playing: bool,
+        focused: bool,
+        theme: &'a Theme,
     ) -> Self {
         Self {
             frame,
@@ -87,6 +91,8 @@ impl<'a> OledDisplayWidget<'a> {
             frame_index,
             total_frames,
             is_playing,
+            focused,
+            theme,
         }
     }
 }
@@ -98,20 +104,34 @@ impl Widget for OledDisplayWidget<'_> {
         }
 
         let (play_text, play_color) = if self.is_playing {
-            (" ▶ PLAY ", RolandTheme::METER_GREEN)
+            (" ▶ PLAY ", self.theme.ok)
         } else {
-            (" ⏸ PAUSE ", RolandTheme::ACCENT_AMBER)
+            (" ⏸ PAUSE ", self.theme.warn)
+        };
+
+        let (border_type, border_color, left_title) = if self.focused {
+            (
+                BorderType::Thick,
+                self.theme.border_focus,
+                " ▸ OLED 128×64 • 1-BIT BMP ",
+            )
+        } else {
+            (
+                BorderType::Rounded,
+                self.theme.border,
+                " OLED 128×64 • 1-BIT BMP ",
+            )
         };
 
         let bezel = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(RolandTheme::BORDER))
-            .style(Style::default().bg(RolandTheme::WELL_BG))
+            .border_type(border_type)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(self.theme.well))
             .title(
                 Title::from(Span::styled(
-                    " OLED 128×64 • 1-BIT BMP ",
-                    Style::default().fg(RolandTheme::TEXT_MUTED),
+                    left_title,
+                    Style::default().fg(self.theme.fg_muted),
                 ))
                 .alignment(Alignment::Left),
             )
@@ -123,7 +143,7 @@ impl Widget for OledDisplayWidget<'_> {
                         self.total_frames
                     ),
                     Style::default()
-                        .fg(RolandTheme::ACCENT_AMBER)
+                        .fg(self.theme.accent_alt)
                         .add_modifier(Modifier::BOLD),
                 ))
                 .alignment(Alignment::Right),
@@ -149,12 +169,25 @@ impl Widget for OledDisplayWidget<'_> {
         let offset_x = inner.x + ((inner.width as usize - cols) / 2) as u16;
         let offset_y = inner.y + ((inner.height as usize - rows) / 2) as u16;
 
-        let lit_color = if self.amber_tint {
-            RolandTheme::ACCENT_AMBER
-        } else {
-            Color::Rgb(242, 246, 252)
+        let (lit_color, screen_bg) = match self.theme.mode {
+            ColorMode::Monochrome => (Color::Reset, Color::Reset),
+            ColorMode::Ansi256 => {
+                let fg = if self.amber_tint {
+                    self.theme.accent_alt
+                } else {
+                    Color::Indexed(255)
+                };
+                (fg, Color::Indexed(232))
+            }
+            ColorMode::TrueColor => {
+                let fg = if self.amber_tint {
+                    self.theme.accent_alt
+                } else {
+                    Color::Rgb(242, 246, 252)
+                };
+                (fg, Color::Rgb(5, 6, 8))
+            }
         };
-        let screen_bg = Color::Rgb(5, 6, 8);
         let cell_style = Style::default().fg(lit_color).bg(screen_bg);
 
         for cy in 0..rows {
