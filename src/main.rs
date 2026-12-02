@@ -4,22 +4,24 @@
 //! sample conformer, and 128×64 monochrome OLED studio for Roland SP-404MKII
 //! users on Linux.
 
-pub mod audio;
-pub mod oled_studio;
-pub mod sample_crate;
-pub mod ui;
+mod audio;
+mod oled_studio;
+mod sample_crate;
+mod ui;
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -55,7 +57,8 @@ fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
         stdout,
         EnterAlternateScreen,
         EnableMouseCapture,
-        EnableBracketedPaste
+        EnableBracketedPaste,
+        SetTitle("SP-404MKII Streamer")
     ) {
         let _ = disable_raw_mode();
         return Err(err);
@@ -74,7 +77,173 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let candidate = Path::new(bin);
+    if candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(bin);
+        if full.is_file() {
+            return Some(full);
+        }
+    }
+    None
+}
+
+fn find_terminal_binary() -> io::Result<PathBuf> {
+    if let Some(term_os) = std::env::var_os("TERMINAL") {
+        let term = term_os.to_string_lossy();
+        let trimmed = term.trim();
+        if !trimmed.is_empty()
+            && let Some(found) = find_in_path(trimmed)
+        {
+            return Ok(found);
+        }
+    }
+
+    for candidate in [
+        "ghostty",
+        "kitty",
+        "foot",
+        "alacritty",
+        "wezterm",
+        "xdg-terminal-exec",
+        "x-terminal-emulator",
+    ] {
+        if let Some(found) = find_in_path(candidate) {
+            return Ok(found);
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "No supported terminal emulator found ($TERMINAL, ghostty, kitty, foot, alacritty, wezterm)",
+    ))
+}
+
+fn build_terminal_launch_args(term_bin: &str, exe: &Path) -> Vec<OsString> {
+    let base = Path::new(term_bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(term_bin);
+
+    match base {
+        "ghostty" => vec![
+            "--class=sp404-streamer".into(),
+            "--title=SP-404MKII Streamer".into(),
+            "--window-width=112".into(),
+            "--window-height=30".into(),
+            "-e".into(),
+            exe.as_os_str().to_os_string(),
+            "--bind-parent-pid".into(),
+        ],
+        "kitty" => vec![
+            "--class".into(),
+            "sp404-streamer".into(),
+            "--title".into(),
+            "SP-404MKII Streamer".into(),
+            "-o".into(),
+            "remember_window_size=no".into(),
+            "-o".into(),
+            "initial_window_width=112c".into(),
+            "-o".into(),
+            "initial_window_height=30c".into(),
+            exe.as_os_str().to_os_string(),
+            "--bind-parent-pid".into(),
+        ],
+        "foot" => vec![
+            "--app-id=sp404-streamer".into(),
+            "--title=SP-404MKII Streamer".into(),
+            "-W".into(),
+            "112x30".into(),
+            exe.as_os_str().to_os_string(),
+            "--bind-parent-pid".into(),
+        ],
+        "alacritty" => vec![
+            "--class".into(),
+            "sp404-streamer".into(),
+            "--title".into(),
+            "SP-404MKII Streamer".into(),
+            "-o".into(),
+            "window.dimensions.columns=112".into(),
+            "-o".into(),
+            "window.dimensions.lines=30".into(),
+            "-e".into(),
+            exe.as_os_str().to_os_string(),
+            "--bind-parent-pid".into(),
+        ],
+        "wezterm" => vec![
+            "start".into(),
+            "--class".into(),
+            "sp404-streamer".into(),
+            "--".into(),
+            exe.as_os_str().to_os_string(),
+            "--bind-parent-pid".into(),
+        ],
+        "xdg-terminal-exec" => vec![exe.as_os_str().to_os_string(), "--bind-parent-pid".into()],
+        _ => vec![
+            "-e".into(),
+            exe.as_os_str().to_os_string(),
+            "--bind-parent-pid".into(),
+        ],
+    }
+}
+
+fn launch_in_dedicated_terminal() -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let term_path = find_terminal_binary()?;
+    let term_str = term_path.to_string_lossy();
+    let args = build_terminal_launch_args(&term_str, &exe);
+    Command::new(&term_path).args(&args).spawn()?;
+    Ok(())
+}
+
+fn print_help() {
+    println!(
+        "sp404-streamer {}\n\n\
+         USAGE:\n\
+         \x20 sp404-streamer [OPTIONS]\n\n\
+         OPTIONS:\n\
+         \x20 --window            Launch inside a dedicated floating terminal window (112x30)\n\
+         \x20 --bind-parent-pid   Attach PipeWire APP_PROCESS_ID to the parent terminal window\n\
+         \x20 --no-window         Force inline TUI startup even without a controlling TTY\n\
+         \x20 -V, --version       Print version information\n\
+         \x20 -h, --help          Print this help message",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 fn main() -> io::Result<()> {
+    let mut wants_window = false;
+    let mut no_window = false;
+    let mut bind_parent_pid = false;
+
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("sp404-streamer {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--window" => wants_window = true,
+            "--no-window" => no_window = true,
+            "--bind-parent-pid" => bind_parent_pid = true,
+            other => {
+                eprintln!("Unknown argument: {other}\nRun with --help for usage.");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    if wants_window || (!io::stdin().is_terminal() && !no_window && !bind_parent_pid) {
+        return launch_in_dedicated_terminal();
+    }
+
     // 1. Initialize file-backed logging so logs never corrupt the alternate screen
     let log_writer = open_log_writer();
     tracing_subscriber::fmt()
@@ -86,7 +255,10 @@ fn main() -> io::Result<()> {
         )
         .init();
 
-    info!("Starting SP-404MKII Streamer TUI...");
+    info!(
+        "Starting SP-404MKII Streamer TUI (bind_parent_pid={})...",
+        bind_parent_pid
+    );
 
     // 2. Install panic hook before entering raw mode so terminal is always restored cleanly
     let previous_hook = std::panic::take_hook();
@@ -97,8 +269,7 @@ fn main() -> io::Result<()> {
 
     // 3. Initialize shared audio state & PipeWire engine threads
     let audio_state = SharedAudioState::new();
-    let (_pipewire_client, command_tx, preview_player) =
-        PipewireClient::start(Arc::clone(&audio_state));
+    let (command_tx, preview_player) = PipewireClient::start(&audio_state, bind_parent_pid);
 
     // 4. Enter alternate screen & launch Ratatui event loop
     let mut terminal = setup_terminal()?;
@@ -107,4 +278,96 @@ fn main() -> io::Result<()> {
 
     restore_terminal();
     run_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_terminal_launch_args_known_terminals() {
+        let exe = Path::new("/usr/bin/sp404-streamer");
+        let to_strings = |args: Vec<OsString>| -> Vec<String> {
+            args.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        assert_eq!(
+            to_strings(build_terminal_launch_args("ghostty", exe)),
+            vec![
+                "--class=sp404-streamer",
+                "--title=SP-404MKII Streamer",
+                "--window-width=112",
+                "--window-height=30",
+                "-e",
+                "/usr/bin/sp404-streamer",
+                "--bind-parent-pid",
+            ]
+        );
+
+        assert_eq!(
+            to_strings(build_terminal_launch_args("/usr/bin/kitty", exe)),
+            vec![
+                "--class",
+                "sp404-streamer",
+                "--title",
+                "SP-404MKII Streamer",
+                "-o",
+                "remember_window_size=no",
+                "-o",
+                "initial_window_width=112c",
+                "-o",
+                "initial_window_height=30c",
+                "/usr/bin/sp404-streamer",
+                "--bind-parent-pid",
+            ]
+        );
+
+        assert_eq!(
+            to_strings(build_terminal_launch_args("foot", exe)),
+            vec![
+                "--app-id=sp404-streamer",
+                "--title=SP-404MKII Streamer",
+                "-W",
+                "112x30",
+                "/usr/bin/sp404-streamer",
+                "--bind-parent-pid",
+            ]
+        );
+
+        assert_eq!(
+            to_strings(build_terminal_launch_args("alacritty", exe)),
+            vec![
+                "--class",
+                "sp404-streamer",
+                "--title",
+                "SP-404MKII Streamer",
+                "-o",
+                "window.dimensions.columns=112",
+                "-o",
+                "window.dimensions.lines=30",
+                "-e",
+                "/usr/bin/sp404-streamer",
+                "--bind-parent-pid",
+            ]
+        );
+
+        assert_eq!(
+            to_strings(build_terminal_launch_args("wezterm", exe)),
+            vec![
+                "start",
+                "--class",
+                "sp404-streamer",
+                "--",
+                "/usr/bin/sp404-streamer",
+                "--bind-parent-pid",
+            ]
+        );
+
+        assert_eq!(
+            to_strings(build_terminal_launch_args("x-terminal-emulator", exe)),
+            vec!["-e", "/usr/bin/sp404-streamer", "--bind-parent-pid"]
+        );
+    }
 }

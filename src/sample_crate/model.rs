@@ -5,7 +5,6 @@ use std::path::PathBuf;
 /// Metadata and waveform preview for a staged sample.
 #[derive(Debug, Clone)]
 pub struct StagedSample {
-    pub id: u64,
     pub source_path: PathBuf,
     pub clean_name: String,
     pub sample_rate: u32,

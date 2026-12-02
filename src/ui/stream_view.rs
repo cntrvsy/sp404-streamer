@@ -38,18 +38,22 @@ impl StreamControl {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Real-time stereo metering snapshot passed to `render_stream_view`.
+pub struct StreamMetrics {
+    pub cur_l: f32,
+    pub cur_r: f32,
+    pub peak_hold_l: f32,
+    pub peak_hold_r: f32,
+    pub is_clipped_l: bool,
+    pub is_clipped_r: bool,
+}
+
 pub fn render_stream_view(
     frame: &mut Frame,
     area: Rect,
     state: &SharedAudioState,
     volume_percent: f32,
-    peak_hold_l: f32,
-    peak_hold_r: f32,
-    cur_l: f32,
-    cur_r: f32,
-    is_clipped_l: bool,
-    is_clipped_r: bool,
+    metrics: &StreamMetrics,
     focus: StreamControl,
     hit_areas: &mut HitAreas,
 ) {
@@ -75,7 +79,7 @@ pub fn render_stream_view(
     ])
     .split(vu_inner);
 
-    let peak_max = cur_l.max(cur_r);
+    let peak_max = metrics.cur_l.max(metrics.cur_r);
     let peak_color = if peak_max >= -0.1 {
         RolandTheme::METER_RED
     } else if peak_max >= -12.0 {
@@ -102,11 +106,21 @@ pub fn render_stream_view(
     frame.render_widget(Paragraph::new(peak_line), vu_rows[0]);
 
     frame.render_widget(
-        VuMeterWidget::new("L", cur_l, peak_hold_l, is_clipped_l),
+        VuMeterWidget::new(
+            "L",
+            metrics.cur_l,
+            metrics.peak_hold_l,
+            metrics.is_clipped_l,
+        ),
         vu_rows[1],
     );
     frame.render_widget(
-        VuMeterWidget::new("R", cur_r, peak_hold_r, is_clipped_r),
+        VuMeterWidget::new(
+            "R",
+            metrics.cur_r,
+            metrics.peak_hold_r,
+            metrics.is_clipped_r,
+        ),
         vu_rows[2],
     );
     frame.render_widget(VuScaleWidget, vu_rows[3]);

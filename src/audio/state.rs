@@ -2,7 +2,7 @@
 //!
 //! Exposes lock-free atomic meters and minimal RwLocks for communicating
 //! audio levels, hotplug state, and active playback sinks between the PipeWire
-//! real-time thread, background command worker, and the egui render loop.
+//! real-time thread, background command worker, and the TUI render loop.
 
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::port_manager::AudioSinkDevice;
 
-/// Shared thread-safe, lock-free audio state between PipeWire processing and egui UI.
+/// Shared thread-safe, lock-free audio state between PipeWire processing and TUI.
 pub struct SharedAudioState {
     /// Packed linear stereo peaks (Left in high 32 bits, Right in low 32 bits, as raw f32 bits).
     /// Updated and read in a single 64-bit atomic transaction to eliminate channel tearing.
@@ -30,9 +30,6 @@ pub struct SharedAudioState {
 
     /// List of available playback sink devices
     pub available_sinks: RwLock<Vec<AudioSinkDevice>>,
-
-    /// Sample rate of stream (e.g., 48000)
-    pub sample_rate: AtomicU32,
 
     /// Master output / monitor gain multiplier (f32 bits, e.g. 1.0 = 100%)
     pub monitor_gain: AtomicU32,
@@ -54,7 +51,6 @@ impl SharedAudioState {
             sp404_node_name: RwLock::new(None),
             selected_sink_name: RwLock::new(None),
             available_sinks: RwLock::new(Vec::new()),
-            sample_rate: AtomicU32::new(48000),
             monitor_gain: AtomicU32::new(1.0f32.to_bits()),
             local_monitor_unlinked: AtomicBool::new(false),
             frame_counter: AtomicU32::new(0),

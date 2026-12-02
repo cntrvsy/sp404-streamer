@@ -163,15 +163,6 @@ impl PreviewPlayer {
         let _ = self.cmd_tx.send(FeederCommand::Stop);
     }
 
-    /// Toggles playback: stops if playing, or plays the sample.
-    pub fn toggle(&self, audio: DecodedAudio) {
-        if self.is_playing() {
-            self.stop();
-        } else {
-            self.play(audio);
-        }
-    }
-
     /// Returns whether a sample preview is currently actively playing.
     pub fn is_playing(&self) -> bool {
         self.is_playing.load(Ordering::Relaxed)

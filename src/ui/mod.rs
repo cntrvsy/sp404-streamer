@@ -10,4 +10,3 @@ pub mod theme;
 pub mod widgets;
 
 pub use app::Sp404TuiApp;
-pub use theme::RolandTheme;

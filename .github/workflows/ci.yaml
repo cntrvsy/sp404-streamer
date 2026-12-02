@@ -37,14 +37,13 @@ jobs:
             libspa-0.2-dev \
             libclang-dev \
             pkg-config \
-            libxkbcommon-dev \
             libwayland-dev
 
       - name: Check code formatting
         run: cargo fmt --check
 
       - name: Run Clippy lints
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test
@@ -72,7 +71,6 @@ jobs:
             libspa-0.2-dev \
             libclang-dev \
             pkg-config \
-            libxkbcommon-dev \
             libwayland-dev \
             libfuse2t64
 
@@ -120,6 +118,9 @@ jobs:
           HERE="$(dirname "$(readlink -f "${0}")")"
           export PATH="${HERE}/usr/bin:${PATH}"
           export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+          if [ ! -t 0 ] && [ "$#" -eq 0 ]; then
+            exec "${HERE}/usr/bin/sp404-streamer" --window
+          fi
           exec "${HERE}/usr/bin/sp404-streamer" "$@"
           EOF
           chmod +x "${APPDIR}/AppRun"

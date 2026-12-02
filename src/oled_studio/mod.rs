@@ -18,7 +18,6 @@ pub const OLED_WIDTH: usize = 128;
 pub const OLED_HEIGHT: usize = 64;
 pub const OLED_PIXELS: usize = OLED_WIDTH * OLED_HEIGHT;
 pub const MAX_SCREENSAVER_FRAMES: usize = 16;
-pub const MAX_STARTUP_FRAMES: usize = 2;
 /// Exact byte size of a 128×64 1-bit Windows v3 BITMAPINFOHEADER BMP file:
 /// 14 (File Header) + 40 (Info Header) + 8 (2-Color Palette) + 1024 (64 rows × 16 bytes) = 1086 bytes.
 pub const SP404_BMP_BYTE_SIZE: usize = 1086;

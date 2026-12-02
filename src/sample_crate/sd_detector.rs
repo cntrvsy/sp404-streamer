@@ -344,11 +344,6 @@ pub fn find_mounted_sd_card() -> Option<SdCardInfo> {
     None
 }
 
-/// Detects an inserted SP-404MKII SD card mounted on the Linux system.
-pub fn detect_sd_card() -> Option<SdCardInfo> {
-    detect_sd_card_full().card
-}
-
 /// Gathers capacity stats, read-only status, and existing kit names for a mount point.
 pub fn build_sd_info(
     mount: &Path,

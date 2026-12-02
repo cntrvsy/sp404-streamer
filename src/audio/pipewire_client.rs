@@ -11,7 +11,7 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use libspa_sys as spa_sys;
 use pipewire as pw;
@@ -33,17 +33,13 @@ pub const BUFFER_CAPACITY: usize = 16384; // ~170ms of 48kHz stereo float sample
 
 /// Background PipeWire engine handling SP-404 device lifecycle,
 /// audio capture, peak metering, and low-latency Discord-ready playback.
-#[allow(dead_code)]
-pub struct PipewireClient {
-    state: Arc<SharedAudioState>,
-    thread_handle: Option<JoinHandle<()>>,
-    worker_handle: Option<JoinHandle<()>>,
-}
+pub struct PipewireClient;
 
 impl PipewireClient {
     pub fn start(
-        state: Arc<SharedAudioState>,
-    ) -> (Self, mpsc::Sender<AudioCommand>, PreviewPlayer) {
+        state: &Arc<SharedAudioState>,
+        bind_parent_pid: bool,
+    ) -> (mpsc::Sender<AudioCommand>, PreviewPlayer) {
         let (command_tx, command_rx) = mpsc::channel::<AudioCommand>();
 
         // Preview ring buffer for Crate sample auditioning
@@ -52,8 +48,8 @@ impl PipewireClient {
         let preview_player = PreviewPlayer::new(preview_prod);
 
         // 1. Dedicated Command Worker Thread (processes UI/registry commands in FIFO order)
-        let state_for_worker = Arc::clone(&state);
-        let worker_handle = thread::Builder::new()
+        let state_for_worker = Arc::clone(state);
+        thread::Builder::new()
             .name("sp404-cmd-worker".into())
             .spawn(move || {
                 while let Ok(cmd) = command_rx.recv() {
@@ -99,32 +95,27 @@ impl PipewireClient {
             .expect("Failed to spawn audio command worker thread");
 
         // 2. Dedicated PipeWire Event Loop Thread
-        let state_clone = Arc::clone(&state);
+        let state_clone = Arc::clone(state);
         let cmd_tx_for_pw = command_tx.clone();
-        let thread_handle = thread::Builder::new()
+        thread::Builder::new()
             .name("sp404-pipewire".into())
             .spawn(move || {
-                if let Err(e) = Self::run_loop(&state_clone, cmd_tx_for_pw, preview_cons) {
+                if let Err(e) =
+                    Self::run_loop(&state_clone, cmd_tx_for_pw, preview_cons, bind_parent_pid)
+                {
                     error!("PipeWire event loop exited with error: {:?}", e);
                 }
             })
             .expect("Failed to spawn PipeWire thread");
 
-        (
-            Self {
-                state,
-                thread_handle: Some(thread_handle),
-                worker_handle: Some(worker_handle),
-            },
-            command_tx,
-            preview_player,
-        )
+        (command_tx, preview_player)
     }
 
     fn run_loop(
         state: &Arc<SharedAudioState>,
         command_tx: mpsc::Sender<AudioCommand>,
         mut preview_consumer: HeapCons<f32>,
+        bind_parent_pid: bool,
     ) -> Result<(), pw::Error> {
         pw::init();
 
@@ -139,7 +130,7 @@ impl PipewireClient {
 
         // 1. Create the Playback Stream
         // Discord (Vesktop) detects application audio through this node by matching process ID
-        let pid_str = std::process::id().to_string();
+        let pid_str = resolve_app_pid(bind_parent_pid).to_string();
         let playback_props = properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Playback",
@@ -444,6 +435,19 @@ impl PipewireClient {
 
         Ok(())
     }
+}
+
+/// Resolves the PID to advertise in PipeWire `APP_PROCESS_ID` so Discord/Vesktop
+/// window audio capture binds to the dedicated terminal window when spawned via `--window`.
+fn resolve_app_pid(bind_parent_pid: bool) -> u32 {
+    if bind_parent_pid {
+        // SAFETY: `getppid` is always safe to call and returns the parent process ID.
+        let ppid = unsafe { libc::getppid() };
+        if ppid > 1 {
+            return ppid as u32;
+        }
+    }
+    std::process::id()
 }
 
 /// Helper function to safely serialize an SPA POD object without panicking.

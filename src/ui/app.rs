@@ -24,7 +24,7 @@ use crate::audio::preview_player::PreviewPlayer;
 use crate::audio::state::SharedAudioState;
 use crate::ui::crate_view::{self, CrateInputMode, CrateState};
 use crate::ui::screen_view::{self, ScreenStudioState};
-use crate::ui::stream_view::{self, StreamControl};
+use crate::ui::stream_view::{self, StreamControl, StreamMetrics};
 use crate::ui::theme::RolandTheme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display, EnumIter, IntoStaticStr)]
@@ -234,17 +234,20 @@ impl Sp404TuiApp {
 
         match self.current_tab {
             AppTab::StreamHud => {
+                let metrics = StreamMetrics {
+                    cur_l,
+                    cur_r,
+                    peak_hold_l: self.peak_hold_l,
+                    peak_hold_r: self.peak_hold_r,
+                    is_clipped_l,
+                    is_clipped_r,
+                };
                 stream_view::render_stream_view(
                     frame,
                     zones[1],
                     &self.state,
                     self.volume_percent,
-                    self.peak_hold_l,
-                    self.peak_hold_r,
-                    cur_l,
-                    cur_r,
-                    is_clipped_l,
-                    is_clipped_r,
+                    &metrics,
                     self.stream_focus,
                     &mut self.hit_areas,
                 );

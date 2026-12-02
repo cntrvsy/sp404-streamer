@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -30,8 +30,6 @@ use crate::ui::app::HitAreas;
 use crate::ui::theme::RolandTheme;
 use crate::ui::widgets::WaveformWidget;
 
-static NEXT_SAMPLE_ID: AtomicU64 = AtomicU64::new(1);
-
 /// Live progress report for background export operations.
 #[derive(Debug, Clone)]
 pub enum ExportProgress {
@@ -46,20 +44,8 @@ pub enum ExportProgress {
 }
 
 impl ExportProgress {
-    pub const fn is_idle(&self) -> bool {
-        matches!(self, Self::Idle)
-    }
-
     pub const fn is_exporting(&self) -> bool {
         matches!(self, Self::Exporting { .. })
-    }
-
-    pub const fn is_success(&self) -> bool {
-        matches!(self, Self::Success(_))
-    }
-
-    pub const fn is_error(&self) -> bool {
-        matches!(self, Self::Error(_))
     }
 }
 
@@ -190,8 +176,7 @@ impl CrateState {
             return;
         }
 
-        let id = NEXT_SAMPLE_ID.fetch_add(1, Ordering::Relaxed);
-        match stage_audio_file(id, path, self.options.max_name_len) {
+        match stage_audio_file(path, self.options.max_name_len) {
             Ok(sample) => {
                 if self.selected_index.is_none() {
                     self.selected_index = Some(self.staged_samples.len());
@@ -908,10 +893,11 @@ fn render_waveform_deck(
             ),
             Span::styled(
                 format!(
-                    "  {} | {} | {}Hz",
+                    "  {} | {} | {}Hz | {}ch",
                     sample.peak_db_formatted(),
                     sample.duration_formatted(),
-                    sample.sample_rate
+                    sample.sample_rate,
+                    sample.channels,
                 ),
                 Style::default().fg(RolandTheme::TEXT_MUTED),
             ),
