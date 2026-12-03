@@ -5,6 +5,7 @@
 //! users on Linux.
 
 mod audio;
+mod desktop;
 mod oled_studio;
 mod sample_crate;
 mod ui;
@@ -19,6 +20,7 @@ use std::sync::Mutex;
 use tracing::info;
 
 use audio::{PipewireClient, SharedAudioState};
+use desktop::APP_ID;
 use ui::Sp404TuiApp;
 use ui::terminal::TerminalGuard;
 use ui::theme::{ColorOverride, Theme};
@@ -97,7 +99,7 @@ fn build_terminal_launch_args(term_bin: &str, exe: &Path) -> Vec<OsString> {
 
     match base {
         "ghostty" => vec![
-            "--class=sp404-streamer".into(),
+            format!("--class={APP_ID}").into(),
             "--title=SP-404MKII Streamer".into(),
             "--window-width=112".into(),
             "--window-height=30".into(),
@@ -107,7 +109,7 @@ fn build_terminal_launch_args(term_bin: &str, exe: &Path) -> Vec<OsString> {
         ],
         "kitty" => vec![
             "--class".into(),
-            "sp404-streamer".into(),
+            APP_ID.into(),
             "--title".into(),
             "SP-404MKII Streamer".into(),
             "-o".into(),
@@ -120,7 +122,7 @@ fn build_terminal_launch_args(term_bin: &str, exe: &Path) -> Vec<OsString> {
             "--bind-parent-pid".into(),
         ],
         "foot" => vec![
-            "--app-id=sp404-streamer".into(),
+            format!("--app-id={APP_ID}").into(),
             "--title=SP-404MKII Streamer".into(),
             "-W".into(),
             "112x30".into(),
@@ -129,7 +131,7 @@ fn build_terminal_launch_args(term_bin: &str, exe: &Path) -> Vec<OsString> {
         ],
         "alacritty" => vec![
             "--class".into(),
-            "sp404-streamer".into(),
+            APP_ID.into(),
             "--title".into(),
             "SP-404MKII Streamer".into(),
             "-o".into(),
@@ -143,7 +145,7 @@ fn build_terminal_launch_args(term_bin: &str, exe: &Path) -> Vec<OsString> {
         "wezterm" => vec![
             "start".into(),
             "--class".into(),
-            "sp404-streamer".into(),
+            APP_ID.into(),
             "--".into(),
             exe.as_os_str().to_os_string(),
             "--bind-parent-pid".into(),
@@ -159,6 +161,7 @@ fn build_terminal_launch_args(term_bin: &str, exe: &Path) -> Vec<OsString> {
 
 fn launch_in_dedicated_terminal(color_override: ColorOverride) -> io::Result<()> {
     let exe = std::env::current_exe()?;
+    desktop::ensure_desktop_integration_installed(&exe);
     let term_path = find_terminal_binary()?;
     let term_str = term_path.to_string_lossy();
     let mut args = build_terminal_launch_args(&term_str, &exe);
@@ -182,6 +185,8 @@ fn print_help() {
          \x20 --no-window         Force inline TUI startup even without a controlling TTY\n\
          \x20 --no-color          Disable ANSI colors and render in high-contrast monochrome\n\
          \x20 --color             Force TrueColor Roland palette regardless of NO_COLOR\n\
+         \x20 --install-desktop   Install XDG .desktop entry and icons to ~/.local/share\n\
+         \x20 --uninstall-desktop Remove XDG .desktop entry and icons from ~/.local/share\n\
          \x20 -V, --version       Print version information\n\
          \x20 -h, --help          Print this help message",
         env!("CARGO_PKG_VERSION")
@@ -202,6 +207,23 @@ fn main() -> io::Result<()> {
             }
             "-V" | "--version" => {
                 println!("sp404-streamer {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--install-desktop" => {
+                let exe = std::env::current_exe()?;
+                let paths = desktop::install_desktop_integration(&exe)?;
+                println!(
+                    "Installed desktop entry: {}\nInstalled SVG icon:     {}\nInstalled PNG icons:    {}, {}",
+                    paths.desktop_file.display(),
+                    paths.svg_icon.display(),
+                    paths.png_256_icon.display(),
+                    paths.png_128_icon.display()
+                );
+                return Ok(());
+            }
+            "--uninstall-desktop" => {
+                desktop::uninstall_desktop_integration()?;
+                println!("Removed SP-404MKII Streamer XDG desktop entry and icons.");
                 return Ok(());
             }
             "--window" => wants_window = true,
@@ -263,7 +285,7 @@ mod tests {
         assert_eq!(
             to_strings(build_terminal_launch_args("ghostty", exe)),
             vec![
-                "--class=sp404-streamer",
+                "--class=io.github.sp404_streamer",
                 "--title=SP-404MKII Streamer",
                 "--window-width=112",
                 "--window-height=30",
@@ -277,7 +299,7 @@ mod tests {
             to_strings(build_terminal_launch_args("/usr/bin/kitty", exe)),
             vec![
                 "--class",
-                "sp404-streamer",
+                "io.github.sp404_streamer",
                 "--title",
                 "SP-404MKII Streamer",
                 "-o",
@@ -294,7 +316,7 @@ mod tests {
         assert_eq!(
             to_strings(build_terminal_launch_args("foot", exe)),
             vec![
-                "--app-id=sp404-streamer",
+                "--app-id=io.github.sp404_streamer",
                 "--title=SP-404MKII Streamer",
                 "-W",
                 "112x30",
@@ -307,7 +329,7 @@ mod tests {
             to_strings(build_terminal_launch_args("alacritty", exe)),
             vec![
                 "--class",
-                "sp404-streamer",
+                "io.github.sp404_streamer",
                 "--title",
                 "SP-404MKII Streamer",
                 "-o",
@@ -325,7 +347,7 @@ mod tests {
             vec![
                 "start",
                 "--class",
-                "sp404-streamer",
+                "io.github.sp404_streamer",
                 "--",
                 "/usr/bin/sp404-streamer",
                 "--bind-parent-pid",
