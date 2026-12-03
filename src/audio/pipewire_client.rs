@@ -5,8 +5,7 @@
 //! - An output playback stream registered with application credentials for Discord window capture.
 //! - A lock-free SPSC ring buffer for inter-stream audio transfer with jitter pre-buffering.
 
-use std::convert::TryInto;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -39,13 +38,13 @@ impl PipewireClient {
     pub fn start(
         state: &Arc<SharedAudioState>,
         bind_parent_pid: bool,
-    ) -> (mpsc::Sender<AudioCommand>, PreviewPlayer) {
+    ) -> io::Result<(mpsc::Sender<AudioCommand>, PreviewPlayer)> {
         let (command_tx, command_rx) = mpsc::channel::<AudioCommand>();
 
         // Preview ring buffer for Crate sample auditioning
         let preview_rb = HeapRb::<f32>::new(BUFFER_CAPACITY);
         let (preview_prod, preview_cons) = preview_rb.split();
-        let preview_player = PreviewPlayer::new(preview_prod);
+        let preview_player = PreviewPlayer::new(preview_prod)?;
 
         // 1. Dedicated Command Worker Thread (processes UI/registry commands in FIFO order)
         let state_for_worker = Arc::clone(state);
@@ -91,8 +90,7 @@ impl PipewireClient {
                         }
                     }
                 }
-            })
-            .expect("Failed to spawn audio command worker thread");
+            })?;
 
         // 2. Dedicated PipeWire Event Loop Thread
         let state_clone = Arc::clone(state);
@@ -105,10 +103,9 @@ impl PipewireClient {
                 {
                     error!("PipeWire event loop exited with error: {:?}", e);
                 }
-            })
-            .expect("Failed to spawn PipeWire thread");
+            })?;
 
-        (command_tx, preview_player)
+        Ok((command_tx, preview_player))
     }
 
     fn run_loop(
@@ -136,7 +133,8 @@ impl PipewireClient {
             *pw::keys::MEDIA_CATEGORY => "Playback",
             *pw::keys::MEDIA_ROLE => "Music",
             *pw::keys::APP_NAME => "SP-404MKII Streamer",
-            *pw::keys::APP_ID => "sp404-streamer",
+            *pw::keys::APP_ID => crate::desktop::APP_ID,
+            *pw::keys::APP_ICON_NAME => crate::desktop::APP_ID,
             *pw::keys::NODE_NAME => "sp404_streamer_playback",
             *pw::keys::NODE_DESCRIPTION => "SP-404MKII Discord Stream",
             *pw::keys::NODE_LATENCY => "256/48000",
@@ -337,6 +335,9 @@ impl PipewireClient {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
             *pw::keys::MEDIA_ROLE => "Music",
+            *pw::keys::APP_NAME => "SP-404MKII Streamer",
+            *pw::keys::APP_ID => crate::desktop::APP_ID,
+            *pw::keys::APP_ICON_NAME => crate::desktop::APP_ID,
             *pw::keys::NODE_NAME => "sp404_streamer_capture",
             *pw::keys::NODE_LATENCY => "256/48000",
             *pw::keys::NODE_AUTOCONNECT => "false",

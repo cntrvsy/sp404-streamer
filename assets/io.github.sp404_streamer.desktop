@@ -2,10 +2,10 @@
 Name=SP-404MKII Streamer
 Comment=Stream Roland SP-404MKII audio live in stereo on Linux
 Exec=sp404-streamer --window
-Icon=sp404-streamer
+Icon=io.github.sp404_streamer
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Mixer;
-StartupWMClass=sp404-streamer
+StartupWMClass=io.github.sp404_streamer
 StartupNotify=true
 Keywords=sp404;roland;sampler;discord;stream;pipewire;audio;

@@ -283,15 +283,13 @@ impl PortManager {
         let linked_l = Command::new("pw-link")
             .args([&ports.left, &in_fl])
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .is_ok_and(|s| s.success());
 
         info!("Linking SP-404 R: {} -> {}", ports.right, in_fr);
         let linked_r = Command::new("pw-link")
             .args([&ports.right, &in_fr])
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .is_ok_and(|s| s.success());
 
         linked_l && linked_r
     }

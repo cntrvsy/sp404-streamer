@@ -304,14 +304,16 @@ pub fn render_file_browser(
     Some(rows[1])
 }
 
-fn is_supported_image(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_lowercase().as_str(),
-        "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp"
-    )
+const IMAGE_EXTENSIONS: &[&str] = &["gif", "png", "jpg", "jpeg", "webp", "bmp"];
+
+pub fn is_supported_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            IMAGE_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
 }
 
 fn shorten_home(path: &Path) -> String {

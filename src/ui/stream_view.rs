@@ -263,8 +263,7 @@ fn render_routing_list(
             Some(name) => available_sinks
                 .iter()
                 .find(|s| &s.name == name)
-                .map(|s| s.description.clone())
-                .unwrap_or_else(|| name.clone()),
+                .map_or_else(|| name.clone(), |s| s.description.clone()),
         },
         max_sink_w,
     );
