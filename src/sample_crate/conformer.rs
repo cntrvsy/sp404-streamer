@@ -301,12 +301,7 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio, ConformerError> {
 
     let track_id = track.id;
     let sample_rate = track.codec_params.sample_rate.unwrap_or(SP404_SAMPLE_RATE);
-    let channels = track
-        .codec_params
-        .channels
-        .map(|c| c.count())
-        .unwrap_or(2)
-        .min(2); // SP-404 supports mono (1) or stereo (2)
+    let channels = track.codec_params.channels.map_or(2, |c| c.count()).min(2); // SP-404 supports mono (1) or stereo (2)
 
     let dec_opts: DecoderOptions = Default::default();
     let mut decoder = symphonia::default::get_codecs()
@@ -362,7 +357,6 @@ pub fn decode_audio_file(path: &Path) -> Result<DecodedAudio, ConformerError> {
             }
             Err(SymphoniaError::DecodeError(err)) => {
                 warn!("Decode frame error: {}", err);
-                continue;
             }
             Err(err) => {
                 return Err(ConformerError::Decode(format!("Fatal decode error: {err}")));

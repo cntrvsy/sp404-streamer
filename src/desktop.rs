@@ -164,8 +164,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+                .map_or(0, |d| d.as_nanos())
         );
         let temp_root = std::env::temp_dir().join(unique);
         let exe = Path::new("/opt/my bin/sp404-streamer");

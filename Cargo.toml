@@ -1,6 +1,6 @@
 [package]
 name = "sp404-streamer"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Lightweight stereo audio bridge for streaming Roland SP-404MKII on Linux"
 license = "MIT"
@@ -38,6 +38,11 @@ manual_let_else = "warn"
 uninlined_format_args = "warn"
 match_same_arms = "warn"
 redundant_clone = "warn"
+map_unwrap_or = "warn"
+needless_continue = "warn"
+needless_pass_by_ref_mut = "warn"
+redundant_else = "warn"
+semicolon_if_nothing_returned = "warn"
 
 [profile.release]
 opt-level = 3

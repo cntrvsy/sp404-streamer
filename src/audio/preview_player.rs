@@ -3,6 +3,7 @@
 //! Feeds decoded 48kHz audio into the PipeWire monitor playback stream
 //! with zero-latency response and instant Spacebar cutoff.
 
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,12 +12,35 @@ use std::time::Duration;
 
 use ringbuf::HeapProd;
 use ringbuf::traits::*;
+use tracing::warn;
 
 use crate::sample_crate::conformer::DecodedAudio;
 
 enum FeederCommand {
     Play(Arc<DecodedAudio>, usize),
     Stop,
+}
+
+fn apply_feeder_command(
+    cmd: FeederCommand,
+    current_audio: &mut Option<Arc<DecodedAudio>>,
+    current_frame: &mut usize,
+    is_playing: &AtomicBool,
+    progress_ratio: &AtomicU32,
+) {
+    match cmd {
+        FeederCommand::Play(audio, start_frame) => {
+            *current_audio = Some(audio);
+            *current_frame = start_frame;
+            is_playing.store(true, Ordering::SeqCst);
+        }
+        FeederCommand::Stop => {
+            *current_audio = None;
+            *current_frame = 0;
+            is_playing.store(false, Ordering::SeqCst);
+            progress_ratio.store(0.0f32.to_bits(), Ordering::Relaxed);
+        }
+    }
 }
 
 /// Controller for auditioning audio samples through the monitor playback stream.
@@ -29,7 +53,7 @@ pub struct PreviewPlayer {
 
 impl PreviewPlayer {
     /// Creates a new `PreviewPlayer` and spawns its background feeder thread.
-    pub fn new(mut producer: HeapProd<f32>) -> Self {
+    pub fn new(mut producer: HeapProd<f32>) -> io::Result<Self> {
         let (cmd_tx, cmd_rx): (Sender<FeederCommand>, Receiver<FeederCommand>) = mpsc::channel();
         let is_playing = Arc::new(AtomicBool::new(false));
         let is_playing_clone = Arc::clone(&is_playing);
@@ -45,27 +69,19 @@ impl PreviewPlayer {
                 loop {
                     // Check for incoming commands
                     match cmd_rx.try_recv() {
-                        Ok(FeederCommand::Play(audio, start_frame)) => {
-                            current_audio = Some(audio);
-                            current_frame = start_frame;
-                            is_playing_clone.store(true, Ordering::SeqCst);
-                        }
-                        Ok(FeederCommand::Stop) => {
-                            current_audio = None;
-                            current_frame = 0;
-                            is_playing_clone.store(false, Ordering::SeqCst);
-                            progress_clone.store(0.0f32.to_bits(), Ordering::Relaxed);
-                        }
+                        Ok(cmd) => apply_feeder_command(
+                            cmd,
+                            &mut current_audio,
+                            &mut current_frame,
+                            &is_playing_clone,
+                            &progress_clone,
+                        ),
                         Err(mpsc::TryRecvError::Disconnected) => break,
                         Err(mpsc::TryRecvError::Empty) => {}
                     }
 
                     if let Some(ref audio) = current_audio {
-                        let total_frames = if audio.samples.is_empty() {
-                            0
-                        } else {
-                            audio.samples[0].len()
-                        };
+                        let total_frames = audio.samples.first().map_or(0, Vec::len);
 
                         if current_frame >= total_frames {
                             current_audio = None;
@@ -89,11 +105,7 @@ impl PreviewPlayer {
                                     (s, s)
                                 } else {
                                     let l = audio.samples[0][current_frame];
-                                    let r = if audio.samples.len() > 1 {
-                                        audio.samples[1][current_frame]
-                                    } else {
-                                        l
-                                    };
+                                    let r = audio.samples.get(1).map_or(l, |ch| ch[current_frame]);
                                     (l, r)
                                 };
 
@@ -113,29 +125,24 @@ impl PreviewPlayer {
                     } else {
                         // When idle, block waiting for next command to save CPU
                         match cmd_rx.recv() {
-                            Ok(FeederCommand::Play(audio, start_frame)) => {
-                                current_audio = Some(audio);
-                                current_frame = start_frame;
-                                is_playing_clone.store(true, Ordering::SeqCst);
-                            }
-                            Ok(FeederCommand::Stop) => {
-                                current_audio = None;
-                                current_frame = 0;
-                                is_playing_clone.store(false, Ordering::SeqCst);
-                                progress_clone.store(0.0f32.to_bits(), Ordering::Relaxed);
-                            }
+                            Ok(cmd) => apply_feeder_command(
+                                cmd,
+                                &mut current_audio,
+                                &mut current_frame,
+                                &is_playing_clone,
+                                &progress_clone,
+                            ),
                             Err(_) => break,
                         }
                     }
                 }
-            })
-            .expect("Failed to spawn preview feeder thread");
+            })?;
 
-        Self {
+        Ok(Self {
             cmd_tx,
             is_playing,
             progress_ratio,
-        }
+        })
     }
 
     /// Starts or restarts playback of the given decoded audio sample.
@@ -146,12 +153,10 @@ impl PreviewPlayer {
     /// Starts playback of the given decoded audio sample from the specified progress ratio (0.0..=1.0).
     pub fn play_at(&self, audio: DecodedAudio, start_ratio: f32) {
         let mut audio_48k = audio;
-        let _ = audio_48k.resample_to_48k();
-        let total = if audio_48k.samples.is_empty() {
-            0
-        } else {
-            audio_48k.samples[0].len()
-        };
+        if let Err(e) = audio_48k.resample_to_48k() {
+            warn!("Preview resample failed: {e}");
+        }
+        let total = audio_48k.samples.first().map_or(0, Vec::len);
         let start_frame = ((start_ratio.clamp(0.0, 1.0) * total as f32) as usize).min(total);
         let _ = self
             .cmd_tx

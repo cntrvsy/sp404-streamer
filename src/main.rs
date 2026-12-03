@@ -29,12 +29,14 @@ fn open_log_writer() -> Mutex<Box<dyn Write + Send>> {
     let log_path = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|state_dir| {
-            let app_dir = state_dir.join("sp404-streamer");
-            let _ = fs::create_dir_all(&app_dir);
-            app_dir.join("sp404-streamer.log")
-        })
-        .unwrap_or_else(|| PathBuf::from("/tmp/sp404-streamer.log"));
+        .map_or_else(
+            || PathBuf::from("/tmp/sp404-streamer.log"),
+            |state_dir| {
+                let app_dir = state_dir.join("sp404-streamer");
+                let _ = fs::create_dir_all(&app_dir);
+                app_dir.join("sp404-streamer.log")
+            },
+        );
 
     let writer: Box<dyn Write + Send> =
         match OpenOptions::new().create(true).append(true).open(log_path) {
@@ -261,11 +263,11 @@ fn main() -> io::Result<()> {
 
     // 2. Initialize shared audio state & PipeWire engine threads
     let audio_state = SharedAudioState::new();
-    let (command_tx, preview_player) = PipewireClient::start(&audio_state, bind_parent_pid);
+    let (command_tx, preview_player) = PipewireClient::start(&audio_state, bind_parent_pid)?;
 
     // 3. Enter scoped alternate screen & run Ratatui TEA event loop
     let mut guard = TerminalGuard::enter()?;
-    let mut app = Sp404TuiApp::new(audio_state, command_tx, preview_player, theme);
+    let mut app = Sp404TuiApp::new(audio_state, command_tx, preview_player, theme)?;
     app.run(&mut guard)
 }
 

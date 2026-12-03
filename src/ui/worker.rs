@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -17,7 +18,9 @@ use crate::oled_studio::{
     GrayFrame, MAX_SCREENSAVER_FRAMES, MonoFrame, OledExportTarget, export_oled_pack_to_dir,
     image_to_gray_frame, load_frames_from_path,
 };
-use crate::sample_crate::conformer::{DecodedAudio, decode_audio_file, stage_audio_file};
+use crate::sample_crate::conformer::{
+    ConformerError, DecodedAudio, decode_audio_file, stage_audio_file,
+};
 use crate::sample_crate::model::{ConformOptions, SdCardInfo, StagedSample};
 use crate::sample_crate::sd_detector::{
     SdDetectionStatus, build_sd_info, detect_sd_card_full, mount_block_device, resolve_import_path,
@@ -135,7 +138,7 @@ impl UiWorker {
     pub fn start(
         decoded_cache: Arc<RwLock<HashMap<PathBuf, DecodedAudio>>>,
         preview_player: PreviewPlayer,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let (effect_tx, effect_rx) = mpsc::channel::<UiEffect>();
         let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
 
@@ -151,8 +154,7 @@ impl UiWorker {
                     }
                     thread::sleep(Duration::from_secs(2));
                 }
-            })
-            .expect("Failed to spawn SD poller thread");
+            })?;
 
         // 2. Main UI Side-Effect Worker Thread
         thread::Builder::new()
@@ -161,13 +163,12 @@ impl UiWorker {
                 while let Ok(effect) = effect_rx.recv() {
                     handle_effect(effect, &decoded_cache, &preview_player, &event_tx);
                 }
-            })
-            .expect("Failed to spawn UI worker thread");
+            })?;
 
-        Self {
+        Ok(Self {
             tx: effect_tx,
             rx: event_rx,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -245,13 +246,20 @@ fn handle_effect(
             ingest_audio_paths_worker(&paths, max_name_len, event_tx);
         }
         UiEffect::DecodeAndAudition { path, seek_ratio } => {
-            if let Some(audio) = ensure_decoded_cached(&path, decoded_cache)
-                && !audio.samples.is_empty()
-                && !audio.samples[0].is_empty()
-            {
-                match seek_ratio {
-                    Some(ratio) => preview_player.play_at(audio, ratio),
-                    None => preview_player.play(audio),
+            match ensure_decoded_cached(&path, decoded_cache) {
+                Ok(audio) => {
+                    if !audio.samples.is_empty() && !audio.samples[0].is_empty() {
+                        match seek_ratio {
+                            Some(ratio) => preview_player.play_at(audio, ratio),
+                            None => preview_player.play(audio),
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = event_tx.send(WorkerEvent::Log {
+                        level: LogLevel::Error,
+                        message: format!("Failed to decode {}: {e}", path.display()),
+                    });
                 }
             }
         }
@@ -261,8 +269,8 @@ fn handle_effect(
             slice_count,
             even_grid,
             sensitivity,
-        } => {
-            if let Some(decoded) = ensure_decoded_cached(&path, decoded_cache) {
+        } => match ensure_decoded_cached(&path, decoded_cache) {
+            Ok(decoded) => {
                 let mode = if even_grid {
                     ChopMode::EvenGrid
                 } else {
@@ -277,7 +285,13 @@ fn handle_effect(
                     slice_ratios,
                 });
             }
-        }
+            Err(e) => {
+                let _ = event_tx.send(WorkerEvent::Log {
+                    level: LogLevel::Error,
+                    message: format!("Failed to slice {}: {e}", path.display()),
+                });
+            }
+        },
         UiEffect::ExportChoppedSlices {
             path,
             base_name,
@@ -287,12 +301,15 @@ fn handle_effect(
             sensitivity,
             options,
         } => {
-            let Some(decoded) = ensure_decoded_cached(&path, decoded_cache) else {
-                let _ = event_tx.send(WorkerEvent::Log {
-                    level: LogLevel::Error,
-                    message: format!("Failed to decode {base_name} for slicing"),
-                });
-                return;
+            let decoded = match ensure_decoded_cached(&path, decoded_cache) {
+                Ok(audio) => audio,
+                Err(e) => {
+                    let _ = event_tx.send(WorkerEvent::Log {
+                        level: LogLevel::Error,
+                        message: format!("Failed to decode {base_name} for slicing: {e}"),
+                    });
+                    return;
+                }
             };
             let mode = if even_grid {
                 ChopMode::EvenGrid
@@ -372,18 +389,18 @@ fn handle_effect(
 fn ensure_decoded_cached(
     path: &Path,
     cache: &Arc<RwLock<HashMap<PathBuf, DecodedAudio>>>,
-) -> Option<DecodedAudio> {
+) -> Result<DecodedAudio, ConformerError> {
     if let Some(cached) = cache.read().get(path).cloned() {
-        return Some(cached);
+        return Ok(cached);
     }
     match decode_audio_file(path) {
         Ok(decoded) => {
             cache.write().insert(path.to_path_buf(), decoded.clone());
-            Some(decoded)
+            Ok(decoded)
         }
         Err(e) => {
             error!("Failed to decode sample {}: {e}", path.display());
-            None
+            Err(e)
         }
     }
 }
@@ -530,12 +547,16 @@ fn paste_oled_clipboard_worker(event_tx: &Sender<WorkerEvent>) {
     });
 }
 
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "wav", "mp3", "flac", "aif", "aiff", "ogg", "opus", "m4a", "aac",
+];
+
 pub fn is_supported_audio_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_lowercase().as_str(),
-        "wav" | "mp3" | "flac" | "aif" | "aiff" | "ogg" | "opus" | "m4a" | "aac"
-    )
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            AUDIO_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
 }
