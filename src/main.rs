@@ -162,7 +162,7 @@ fn build_terminal_launch_args(term_bin: &str, exe: &Path) -> Vec<OsString> {
 }
 
 fn launch_in_dedicated_terminal(color_override: ColorOverride) -> io::Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = desktop::resolve_self_exe()?;
     desktop::ensure_desktop_integration_installed(&exe);
     let term_path = find_terminal_binary()?;
     let term_str = term_path.to_string_lossy();
@@ -212,7 +212,7 @@ fn main() -> io::Result<()> {
                 return Ok(());
             }
             "--install-desktop" => {
-                let exe = std::env::current_exe()?;
+                let exe = desktop::resolve_self_exe()?;
                 let paths = desktop::install_desktop_integration(&exe)?;
                 println!(
                     "Installed desktop entry: {}\nInstalled SVG icon:     {}\nInstalled PNG icons:    {}, {}",

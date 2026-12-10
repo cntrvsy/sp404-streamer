@@ -1,5 +1,6 @@
 //! Self-installing XDG desktop entry and icon assets for Linux/Wayland compositors.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,26 @@ impl InstallPaths {
             png_128_icon: hicolor.join(format!("128x128/apps/{APP_ID}.png")),
         }
     }
+}
+
+/// Returns `true` when executed from inside a mounted Linux AppImage.
+pub fn is_running_as_appimage() -> bool {
+    std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty())
+}
+
+fn resolve_self_exe_from(appimage: Option<OsString>, current_exe: PathBuf) -> PathBuf {
+    match appimage {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => current_exe,
+    }
+}
+
+/// Resolves the persistent executable path, preferring `$APPIMAGE` over `/tmp/.mount_*`.
+pub fn resolve_self_exe() -> io::Result<PathBuf> {
+    Ok(resolve_self_exe_from(
+        std::env::var_os("APPIMAGE"),
+        std::env::current_exe()?,
+    ))
 }
 
 /// Resolves `$XDG_DATA_HOME` or falls back to `$HOME/.local/share`.
@@ -115,6 +136,9 @@ pub fn install_desktop_integration(exe: &Path) -> io::Result<InstallPaths> {
 
 /// Silently installs missing XDG icons/`.desktop` integration on first `--window` launch.
 pub fn ensure_desktop_integration_installed(exe: &Path) {
+    if is_running_as_appimage() {
+        return;
+    }
     let Ok(data_dir) = resolve_xdg_data_dir() else {
         return;
     };
@@ -187,5 +211,21 @@ mod tests {
         assert!(!paths.png_128_icon.exists());
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_resolve_self_exe_prefers_appimage_env() {
+        let current = PathBuf::from("/tmp/.mount_sp404XYZ/usr/bin/sp404-streamer");
+        let appimage = PathBuf::from("/home/user/Applications/sp404-streamer-x86_64.AppImage");
+
+        assert_eq!(
+            resolve_self_exe_from(Some(appimage.as_os_str().to_os_string()), current.clone()),
+            appimage
+        );
+        assert_eq!(
+            resolve_self_exe_from(Some(OsString::new()), current.clone()),
+            current
+        );
+        assert_eq!(resolve_self_exe_from(None, current.clone()), current);
     }
 }

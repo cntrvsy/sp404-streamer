@@ -440,12 +440,31 @@ impl PipewireClient {
 
 /// Resolves the PID to advertise in PipeWire `APP_PROCESS_ID` so Discord/Vesktop
 /// window audio capture binds to the dedicated terminal window when spawned via `--window`.
+fn parse_ppid_from_status(status: &str) -> Option<u32> {
+    status.lines().find_map(|line| {
+        line.strip_prefix("PPid:")
+            .and_then(|rest| rest.trim().parse::<u32>().ok())
+    })
+}
+
+fn read_parent_pid(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    parse_ppid_from_status(&status)
+}
+
 fn resolve_app_pid(bind_parent_pid: bool) -> u32 {
     if bind_parent_pid {
         // SAFETY: `getppid` is always safe to call and returns the parent process ID.
         let ppid = unsafe { libc::getppid() };
         if ppid > 1 {
-            return ppid as u32;
+            let ppid_u32 = ppid as u32;
+            if crate::desktop::is_running_as_appimage()
+                && let Some(gppid) = read_parent_pid(ppid_u32)
+                && gppid > 1
+            {
+                return gppid;
+            }
+            return ppid_u32;
         }
     }
     std::process::id()
@@ -459,4 +478,17 @@ fn serialize_spa_pod(pod_obj: pw::spa::pod::Object) -> Result<Vec<u8>, pw::Error
     )
     .map(|(cursor, _)| cursor.into_inner())
     .map_err(|_| pw::Error::CreationFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ppid_from_status() {
+        let sample = "Name:\tAppRun\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t4210\nPid:\t4210\nPPid:\t4100\n";
+        assert_eq!(parse_ppid_from_status(sample), Some(4100));
+        assert_eq!(parse_ppid_from_status("Name:\tfoo\nPid:\t10\n"), None);
+        assert_eq!(parse_ppid_from_status("PPid:\tnot_a_number\n"), None);
+    }
 }
