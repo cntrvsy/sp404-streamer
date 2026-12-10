@@ -191,24 +191,15 @@ OPTIONS:
 
 ## Installation & Building
 
-### Pre-built Binaries & Installer
+### Pre-built AppImage (Linux)
 
-Download either the standalone Linux binary (`sp404-streamer-linux-x86_64`) or the full archive (`sp404-streamer-x86_64-linux.tar.gz`, containing the binary, `install.sh`, `.desktop` launcher, AppStream metainfo, and icons) along with `sp404-streamer-checksums.txt` from [Releases](https://github.com/cntrvsy/sp404-streamer/releases):
+Download `sp404-streamer-x86_64.AppImage` and `sp404-streamer-checksums.txt` from [Releases](https://github.com/cntrvsy/sp404-streamer/releases):
 
 ```bash
-# Option 1: Install binary, .desktop entry, and icons cleanly to ~/.local
-tar -xzf sp404-streamer-x86_64-linux.tar.gz
-cd sp404-streamer-x86_64-linux && ./install.sh
-
-# Option 2: Run the standalone binary and self-register its desktop icon
-chmod +x sp404-streamer-linux-x86_64
-./sp404-streamer-linux-x86_64 --install-desktop
-./sp404-streamer-linux-x86_64 --window
+# Integrate with Gear Lever (for automatic desktop/icon registration) or run directly:
+chmod +x sp404-streamer-x86_64.AppImage
+./sp404-streamer-x86_64.AppImage --window
 ```
-
-### Arch Linux / CachyOS (`PKGBUILD`)
-
-A packaging recipe is provided at [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD) for building and installing system-wide (`/usr/bin`, `/usr/share/applications`, and `/usr/share/icons/hicolor`).
 
 ### Building from Source
 

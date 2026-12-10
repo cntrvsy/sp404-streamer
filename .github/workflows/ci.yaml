@@ -91,33 +91,49 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package Linux binary & release archive
+      - name: Package Linux AppImage
         run: |
-          cp target/release/sp404-streamer sp404-streamer-linux-x86_64
-          chmod +x sp404-streamer-linux-x86_64
+          APP_ID="io.github.sp404_streamer"
+          APP_DIR="AppDir"
+          mkdir -p \
+            "${APP_DIR}/usr/bin" \
+            "${APP_DIR}/usr/share/applications" \
+            "${APP_DIR}/usr/share/metainfo" \
+            "${APP_DIR}/usr/share/icons/hicolor/scalable/apps" \
+            "${APP_DIR}/usr/share/icons/hicolor/128x128/apps" \
+            "${APP_DIR}/usr/share/icons/hicolor/256x256/apps"
 
-          PKG_NAME="sp404-streamer-x86_64-linux"
-          mkdir -p "${PKG_NAME}"
-          cp target/release/sp404-streamer "${PKG_NAME}/"
-          cp install.sh "${PKG_NAME}/"
-          cp assets/io.github.sp404_streamer.desktop "${PKG_NAME}/"
-          cp assets/io.github.sp404_streamer.metainfo.xml "${PKG_NAME}/"
-          cp assets/icon-256.png "${PKG_NAME}/"
-          cp assets/sp404-streamer.png "${PKG_NAME}/"
-          cp assets/sp404-streamer.svg "${PKG_NAME}/"
-          cp README.md "${PKG_NAME}/"
-          cp LICENSE "${PKG_NAME}/"
-          tar -czf "${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          cp target/release/sp404-streamer "${APP_DIR}/usr/bin/sp404-streamer"
+          chmod +x "${APP_DIR}/usr/bin/sp404-streamer"
+
+          cat <<'EOF' > "${APP_DIR}/AppRun"
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/sp404-streamer" "$@"
+          EOF
+          chmod +x "${APP_DIR}/AppRun"
+
+          cp "assets/${APP_ID}.desktop" "${APP_DIR}/${APP_ID}.desktop"
+          cp "assets/${APP_ID}.desktop" "${APP_DIR}/usr/share/applications/${APP_ID}.desktop"
+          cp "assets/${APP_ID}.metainfo.xml" "${APP_DIR}/usr/share/metainfo/${APP_ID}.metainfo.xml"
+          cp "assets/icon-256.png" "${APP_DIR}/${APP_ID}.png"
+          ln -sf "${APP_ID}.png" "${APP_DIR}/.DirIcon"
+          cp "assets/sp404-streamer.svg" "${APP_DIR}/usr/share/icons/hicolor/scalable/apps/${APP_ID}.svg"
+          cp "assets/sp404-streamer.png" "${APP_DIR}/usr/share/icons/hicolor/128x128/apps/${APP_ID}.png"
+          cp "assets/icon-256.png" "${APP_DIR}/usr/share/icons/hicolor/256x256/apps/${APP_ID}.png"
+
+          curl -fsSL -o appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool --no-appstream "${APP_DIR}" sp404-streamer-x86_64.AppImage
 
       - name: Generate SHA-256 checksums
         run: |
-          sha256sum sp404-streamer-linux-x86_64 sp404-streamer-x86_64-linux.tar.gz > sp404-streamer-checksums.txt
+          sha256sum sp404-streamer-x86_64.AppImage > sp404-streamer-checksums.txt
 
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            sp404-streamer-linux-x86_64
-            sp404-streamer-x86_64-linux.tar.gz
+            sp404-streamer-x86_64.AppImage
             sp404-streamer-checksums.txt
           generate_release_notes: true
