@@ -436,7 +436,9 @@ impl Sp404TuiApp {
             )),
             Line::from("  Tab Switch pane | j/k Move | h/l Dir nav | Enter Stage | a Stage folder"),
             Line::from("  Space Preview/Play | Del Remove | C Clear | / Filter | h Auto-Chop"),
-            Line::from("  [/] Slices | g Grid/Trans | -/+ Sens | X Chop export | w Export modal"),
+            Line::from(
+                "  [/] Slices | g Grid/Trans | -/+ Sens | X Chop export | O/A OS picker | w Export",
+            ),
             Line::from(""),
             Line::from(Span::styled(
                 "3. OLED STUDIO (128×64 Braille)",

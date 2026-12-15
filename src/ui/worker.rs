@@ -85,6 +85,14 @@ pub enum UiEffect {
         dir: PathBuf,
         target: OledExportTarget,
     },
+    PickNativeAudioFiles {
+        start_dir: PathBuf,
+        max_name_len: usize,
+    },
+    PickNativeAudioFolder {
+        start_dir: PathBuf,
+        max_name_len: usize,
+    },
 }
 
 /// Asynchronous results streamed back from background workers into the TUI state loop.
@@ -383,6 +391,36 @@ fn handle_effect(
                 });
             }
         },
+        UiEffect::PickNativeAudioFiles {
+            start_dir,
+            max_name_len,
+        } => match pick_native_paths(&start_dir, NativePickMode::AudioFiles) {
+            Ok(paths) if !paths.is_empty() => {
+                ingest_audio_paths_worker(&paths, max_name_len, event_tx);
+            }
+            Ok(_) => {}
+            Err(msg) => {
+                let _ = event_tx.send(WorkerEvent::Log {
+                    level: LogLevel::Warn,
+                    message: msg,
+                });
+            }
+        },
+        UiEffect::PickNativeAudioFolder {
+            start_dir,
+            max_name_len,
+        } => match pick_native_paths(&start_dir, NativePickMode::Directory) {
+            Ok(paths) if !paths.is_empty() => {
+                ingest_audio_paths_worker(&paths, max_name_len, event_tx);
+            }
+            Ok(_) => {}
+            Err(msg) => {
+                let _ = event_tx.send(WorkerEvent::Log {
+                    level: LogLevel::Warn,
+                    message: msg,
+                });
+            }
+        },
     }
 }
 
@@ -559,4 +597,71 @@ pub fn is_supported_audio_extension(path: &Path) -> bool {
                 .iter()
                 .any(|allowed| ext.eq_ignore_ascii_case(allowed))
         })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NativePickMode {
+    AudioFiles,
+    Directory,
+}
+
+fn pick_native_paths(start_dir: &Path, mode: NativePickMode) -> Result<Vec<PathBuf>, String> {
+    let start_arg = format!("{}/", start_dir.display());
+    let mut zenity = std::process::Command::new("zenity");
+    zenity
+        .arg("--file-selection")
+        .arg("--filename")
+        .arg(&start_arg);
+    match mode {
+        NativePickMode::AudioFiles => {
+            zenity
+                .args(["--title=Select Audio Samples", "--multiple", "--separator=\n"])
+                .arg("--file-filter=Audio | *.wav *.mp3 *.flac *.aif *.aiff *.ogg *.opus *.m4a *.aac");
+        }
+        NativePickMode::Directory => {
+            zenity.args(["--title=Select Folder", "--directory"]);
+        }
+    }
+
+    if let Ok(output) = zenity.output() {
+        if !output.status.success() {
+            return Ok(Vec::new());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Ok(stdout
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect());
+    }
+
+    let mut kdialog = std::process::Command::new("kdialog");
+    match mode {
+        NativePickMode::AudioFiles => {
+            kdialog
+                .args(["--getopenfilename", &start_arg])
+                .arg("*.wav *.mp3 *.flac *.aif *.aiff *.ogg *.opus *.m4a *.aac | Audio")
+                .args(["--multiple", "--separate-output"]);
+        }
+        NativePickMode::Directory => {
+            kdialog.args(["--getexistingdirectory", &start_arg]);
+        }
+    }
+
+    match kdialog.output() {
+        Ok(output) => {
+            if !output.status.success() {
+                return Ok(Vec::new());
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            Ok(stdout
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect())
+        }
+        Err(_) => Err("Neither zenity nor kdialog found; use the built-in TUI browser".to_string()),
+    }
 }

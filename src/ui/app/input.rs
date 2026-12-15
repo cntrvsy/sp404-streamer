@@ -410,6 +410,20 @@ impl Sp404TuiApp {
             self.active_modal = ActiveModal::ExportCrate;
             return;
         }
+        if key.code == KeyCode::Char('O') {
+            self.worker.send(UiEffect::PickNativeAudioFiles {
+                start_dir: self.crate_state.browser.current_dir.clone(),
+                max_name_len: self.crate_state.options.max_name_len,
+            });
+            return;
+        }
+        if key.code == KeyCode::Char('A') {
+            self.worker.send(UiEffect::PickNativeAudioFolder {
+                start_dir: self.crate_state.browser.current_dir.clone(),
+                max_name_len: self.crate_state.options.max_name_len,
+            });
+            return;
+        }
 
         match self.crate_state.active_pane {
             CratePane::Browser => match key.code {
